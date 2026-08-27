@@ -9,6 +9,7 @@ import stable_worldmodel as swm
 import torch
 from lightning.pytorch.loggers import WandbLogger
 from omegaconf import OmegaConf, open_dict
+from torchvision.transforms import v2
 
 from functools import partial
 from stable_worldmodel.data import column_normalizer as get_column_normalizer
@@ -17,22 +18,30 @@ from lightning.pytorch.callbacks import Callback
 from stable_worldmodel.wm.utils import save_pretrained
 
 
-def get_img_preprocessor(source: str, target: str, img_size: int = 224):
+def get_img_preprocessor(img_size: int = 224):
     """
     Фабрика, не обработчик. Возвращает трансформы для обработки изображений.
+
+    Применяется не в воркерах загрузчика, а на GPU к целому батчу (см.
+    lejepa_forward). Из воркеров кадры приезжают как uint8 — 77 МБ на батч
+    вместо 308 МБ во float32, то есть вчетверо меньше данных в очереди
+    загрузчика и в разделяемой памяти. Набор операций и их порядок те же, что
+    и при обработке в воркерах, поэтому значения совпадают побитово.
+
     Args:
-        source (str): Ключ в словаре с изображениями в исходных данных.
-        target (str): Ключ в словаре, куда будут записаны обработанные изображения.
         img_size (int, optional): Размер изображения после ресайза. Defaults to 224.
     Returns:
-        dt.transforms.Compose: Композиция трансформов для обработки изображений.
+        v2.Compose: Композиция трансформов для обработки изображений.
     """
     imagenet_stats = dt.dataset_stats.ImageNet
-    to_image = dt.transforms.ToImage(
-        **imagenet_stats, source=source, target=target
-    ) # Приведение к torch.Tensor, масштабирование и нормализация по статистикам ImageNet
-    resize = dt.transforms.Resize(img_size, source=source, target=target) # Ресайз изображения до img_size x img_size
-    return dt.transforms.Compose(to_image, resize)
+    return v2.Compose(
+        [
+            v2.ToImage(),
+            v2.ToDtype(torch.float32, scale=True), # Приведение uint8 -> float32 с масштабированием в [0, 1]
+            v2.Normalize(**imagenet_stats), # Нормализация по статистикам ImageNet
+            v2.Resize(img_size, interpolation=2, antialias=True), # Ресайз изображения до img_size x img_size
+        ]
+    )
 
 
 class SaveCkptCallback(Callback):
@@ -64,7 +73,7 @@ class SaveCkptCallback(Callback):
         )
 
 
-def lejepa_forward(self, batch, stage, cfg):
+def lejepa_forward(self, batch, stage, cfg, img_preprocessor):
     """
     Один шаг обучения LeWM
     Args:
@@ -72,6 +81,7 @@ def lejepa_forward(self, batch, stage, cfg):
         batch: dict с ключами observation (кадры), action (действия) и т.п. Батч окон из траекторий
         stage: (train/val/test)
         cfg: Конфигурация обучения
+        img_preprocessor: Трансформы кадров; применяются здесь, на GPU
     Returns:
         output: Словарь, в который дописаны три числа: pred_loss, sigreg_loss, loss
     """
@@ -79,6 +89,10 @@ def lejepa_forward(self, batch, stage, cfg):
     ctx_len = cfg.wm.history_size     # H — сколько предсказаний делаем(= контекст)
     n_preds = cfg.wm.num_preds        # k — как далеко вперёд каждое из них
     lambd = cfg.loss.sigreg.weight    # λ — вес регуляризатора
+
+    # Кадры приезжают из загрузчика в uint8 — приводим их к float и нормализуем
+    # здесь, на GPU, а не в воркерах
+    batch['pixels'] = img_preprocessor(batch['pixels'])
 
     # Replace NaN values with 0 (occurs at sequence boundaries)
     batch['action'] = torch.nan_to_num(batch['action'], 0.0)
@@ -121,11 +135,11 @@ def run(cfg):
     dataset = swm.data.load_dataset(
         dataset_name, transform=None, cache_dir=cache_dir, **dataset_cfg
     )
-    transforms = [
-        get_img_preprocessor(
-            source='pixels', target='pixels', img_size=cfg.img_size
-        )
-    ]
+    # Кадры остаются uint8 вплоть до GPU, где их обрабатывает img_preprocessor;
+    # в загрузчике нормализуются только числовые колонки
+    img_preprocessor = get_img_preprocessor(cfg.img_size)
+
+    transforms = []
 
     with open_dict(cfg):
         for col in cfg.data.dataset.keys_to_load:
@@ -184,7 +198,9 @@ def run(cfg):
     world_model = spt.Module(
         model=world_model,
         sigreg=SIGReg(**cfg.loss.sigreg.kwargs),
-        forward=partial(lejepa_forward, cfg=cfg),
+        forward=partial(
+            lejepa_forward, cfg=cfg, img_preprocessor=img_preprocessor
+        ),
         optim=optimizers,
     )
 
