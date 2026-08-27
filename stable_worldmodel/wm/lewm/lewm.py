@@ -29,7 +29,7 @@ class LeWM(nn.Module):
         b = pixels.size(0)
         pixels = rearrange(
             pixels, 'b t ... -> (b t) ...'
-        )  # flatten for encoding
+        )  # объединение батча и временной размерности, чтобы подать в энкодер
         output = self.encoder(pixels, interpolate_pos_encoding=True)
         pixels_emb = output.last_hidden_state[:, 0]  # cls token
         emb = self.projector(pixels_emb)
@@ -64,6 +64,10 @@ class LeWM(nn.Module):
          - T is the planning horizon
         Returns ``info`` with ``predicted_emb`` of shape (B, S, H + T, D);
         the first H entries are the encoded context frames.
+
+        info['pixels']          (B, S, H, C, h, w)   контекст (реальные кадры)
+        info['action_history']  (B, S, H-1, A)       действия МЕЖДУ контекстными кадрами
+        action_sequence         (B, S, T, A)         кандидаты — то, что оптимизирует солвер
         """
         if history_size is None:
             history_size = getattr(self.predictor, 'num_frames', 3)

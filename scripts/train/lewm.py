@@ -18,11 +18,20 @@ from stable_worldmodel.wm.utils import save_pretrained
 
 
 def get_img_preprocessor(source: str, target: str, img_size: int = 224):
+    """
+    Фабрика, не обработчик. Возвращает трансформы для обработки изображений.
+    Args:
+        source (str): Ключ в словаре с изображениями в исходных данных.
+        target (str): Ключ в словаре, куда будут записаны обработанные изображения.
+        img_size (int, optional): Размер изображения после ресайза. Defaults to 224.
+    Returns:
+        dt.transforms.Compose: Композиция трансформов для обработки изображений.
+    """
     imagenet_stats = dt.dataset_stats.ImageNet
     to_image = dt.transforms.ToImage(
         **imagenet_stats, source=source, target=target
-    )
-    resize = dt.transforms.Resize(img_size, source=source, target=target)
+    ) # Приведение к torch.Tensor, масштабирование и нормализация по статистикам ImageNet
+    resize = dt.transforms.Resize(img_size, source=source, target=target) # Ресайз изображения до img_size x img_size
     return dt.transforms.Compose(to_image, resize)
 
 
@@ -56,16 +65,25 @@ class SaveCkptCallback(Callback):
 
 
 def lejepa_forward(self, batch, stage, cfg):
-    """encode observations, predict next states, compute losses."""
+    """
+    Один шаг обучения LeWM
+    Args:
+        self: Модель LeWM
+        batch: dict с ключами observation (кадры), action (действия) и т.п. Батч окон из траекторий
+        stage: (train/val/test)
+        cfg: Конфигурация обучения
+    Returns:
+        output: Словарь, в который дописаны три числа: pred_loss, sigreg_loss, loss
+    """
 
-    ctx_len = cfg.wm.history_size
-    n_preds = cfg.wm.num_preds
-    lambd = cfg.loss.sigreg.weight
+    ctx_len = cfg.wm.history_size     # H — сколько предсказаний делаем(= контекст)
+    n_preds = cfg.wm.num_preds        # k — как далеко вперёд каждое из них
+    lambd = cfg.loss.sigreg.weight    # λ — вес регуляризатора
 
     # Replace NaN values with 0 (occurs at sequence boundaries)
     batch['action'] = torch.nan_to_num(batch['action'], 0.0)
 
-    output = self.model.encode(batch)
+    output = self.model.encode(batch) # Энкодер выдаёт эмбеддинги для кадров и действий
 
     emb = output['emb']  # (B, T, D)
     act_emb = output['act_emb']
@@ -115,10 +133,11 @@ def run(cfg):
                 continue
 
             normalizer = get_column_normalizer(dataset, col, col)
+            # Нормализатор для действий и других колонок, кроме пикселей. !!! Перед разделением на train/val
             transforms.append(normalizer)
 
         cfg.model.action_encoder.input_dim = (
-            cfg.data.dataset.frameskip * dataset.get_dim('action')
+            cfg.data.dataset.frameskip * dataset.get_dim('action') # Конкатенация действий frame skip * размерность действия
         )
 
     transform = spt.data.transforms.Compose(*transforms)
@@ -145,7 +164,7 @@ def run(cfg):
     ##       model / optim      ##
     ##############################
 
-    world_model = hydra.utils.instantiate(cfg.model)
+    world_model = hydra.utils.instantiate(cfg.model) # На выходе nn.Module с предиктором и энкодером
 
     total_steps = cfg.trainer.max_epochs * len(train)
     optimizers = {
@@ -157,7 +176,7 @@ def run(cfg):
                 'warmup_steps': max(1, int(0.01 * total_steps)),
                 'max_steps': total_steps,
             },
-            'interval': 'epoch',
+            'interval': 'step', # Собственный патч для оптимизатора, чтобы scheduler работал на шаге, а не на эпохе
         },
     }
 
@@ -209,7 +228,7 @@ def run(cfg):
         ckpt_path=ckpt_path if ckpt_path.exists() else None,
     )
 
-    manager()
+    manager() # Один этап обучения. Внутри manager() вызывается trainer.fit(module, data), где module.forward = lejepa_forward
     return
 
 
