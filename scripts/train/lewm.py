@@ -72,18 +72,27 @@ def split_episodes(dataset, fractions, generator):
     return np.split(order, bounds)
 
 
-def windows_of(dataset, episodes):
+def windows_of(dataset, episodes, generator=None):
     """
     Подмножество окон, целиком лежащих в перечисленных эпизодах.
+
+    Порядок окон перемешивается. Подряд они идут эпизод за эпизодом, а
+    валидационный загрузчик работает без shuffle — тогда батч целиком состоит
+    из соседних почти одинаковых окон двух-трёх эпизодов. На pred_loss это не
+    влияет, а SIGReg меряет разброс эмбеддингов внутри батча и на таком батче
+    показывает 34 вместо 1.3.
 
     Args:
         dataset: Датасет с полем clip_indices.
         episodes: Номера эпизодов, которые нужно оставить.
+        generator: Генератор для перемешивания; без него порядок исходный.
     Returns:
         torch.utils.data.Subset: Окна только из этих эпизодов.
     """
     window_episode = np.array([ep for ep, _ in dataset.clip_indices])
     keep = np.nonzero(np.isin(window_episode, episodes))[0]
+    if generator is not None:
+        keep = keep[torch.randperm(len(keep), generator=generator).numpy()]
     return torch.utils.data.Subset(dataset, keep.tolist())
 
 
@@ -206,8 +215,8 @@ def run(cfg):
         [cfg.train_split, cfg.val_split, cfg.test_split],
         generator=rnd_gen,
     )
-    train_set = windows_of(dataset, train_eps)
-    val_set = windows_of(dataset, val_eps)
+    train_set = windows_of(dataset, train_eps, generator=rnd_gen)
+    val_set = windows_of(dataset, val_eps, generator=rnd_gen)
     # Тестовые эпизоды в обучении не участвуют вовсе: на них eval_wm.py
     # считает success rate, поэтому список сохраняем рядом с чекпойнтами
     ckpt_dir = Path(
