@@ -4,6 +4,7 @@ import os
 
 os.environ['MUJOCO_GL'] = 'egl'
 
+import json
 import time
 from pathlib import Path
 
@@ -156,6 +157,24 @@ def run(cfg: DictConfig):
 
     # remove all the lines of dataset for which dataset['step_idx'] > max_start_per_row
     valid_mask = dataset.get_col_data('step_idx') <= max_start_per_row
+
+    # Обучение кладёт рядом с чекпойнтами разбиение по эпизодам. Если оно есть,
+    # стартовые состояния берём только из тестовых эпизодов — тех, которых
+    # модель не видела ни в обучении, ни в валидации.
+    split_path = results_path / 'split.json'
+    if split_path.exists():
+        test_episodes = json.loads(split_path.read_text())['test']
+        valid_mask &= np.isin(dataset.get_col_data(col_name), test_episodes)
+        print(
+            f'[eval] using held-out split: {len(test_episodes)} test episodes '
+            f'(from {split_path})'
+        )
+    else:
+        print(
+            f'[eval] no split.json next to the checkpoint ({split_path}); '
+            'starting states are drawn from the whole dataset'
+        )
+
     valid_indices = np.nonzero(valid_mask)[0]
     print(valid_mask.sum(), 'valid starting points found for evaluation.')
 

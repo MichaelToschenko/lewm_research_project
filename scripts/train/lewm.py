@@ -1,7 +1,9 @@
+import json
 import os
 from pathlib import Path
 
 import hydra
+import numpy as np
 import lightning as pl
 import stable_pretraining as spt
 from stable_pretraining import data as dt
@@ -42,6 +44,47 @@ def get_img_preprocessor(img_size: int = 224):
             v2.Resize(img_size, interpolation=2, antialias=True), # Ресайз изображения до img_size x img_size
         ]
     )
+
+
+def split_episodes(dataset, fractions, generator):
+    """
+    Разделить эпизоды датасета на части в заданных долях.
+
+    Делим именно эпизоды, а не окна. Окна нарезаются со сдвигом в один кадр
+    и перекрываются на 19 кадров из 20, поэтому при разделении по окнам почти
+    каждое валидационное окно стоит на тех же кадрах, что и соседнее
+    тренировочное, и валидация ничего не измеряет.
+
+    Args:
+        dataset: Датасет с полем clip_indices — списком пар (эпизод, старт).
+        fractions: Доли эпизодов по частям; должны давать в сумме 1.
+        generator: Генератор случайных чисел для перемешивания эпизодов.
+    Returns:
+        list[np.ndarray]: Номера эпизодов в каждой части.
+    """
+    total = sum(fractions)
+    if abs(total - 1.0) > 1e-6:
+        raise ValueError(f'Доли частей должны давать в сумме 1, а дают {total}')
+
+    episodes = np.unique([ep for ep, _ in dataset.clip_indices])
+    order = episodes[torch.randperm(len(episodes), generator=generator).numpy()]
+    bounds = np.cumsum([round(f * len(episodes)) for f in fractions[:-1]])
+    return np.split(order, bounds)
+
+
+def windows_of(dataset, episodes):
+    """
+    Подмножество окон, целиком лежащих в перечисленных эпизодах.
+
+    Args:
+        dataset: Датасет с полем clip_indices.
+        episodes: Номера эпизодов, которые нужно оставить.
+    Returns:
+        torch.utils.data.Subset: Окна только из этих эпизодов.
+    """
+    window_episode = np.array([ep for ep, _ in dataset.clip_indices])
+    keep = np.nonzero(np.isin(window_episode, episodes))[0]
+    return torch.utils.data.Subset(dataset, keep.tolist())
 
 
 class SaveCkptCallback(Callback):
@@ -158,10 +201,33 @@ def run(cfg):
     dataset.transform = transform
 
     rnd_gen = torch.Generator().manual_seed(cfg.seed)
-    train_set, val_set = spt.data.random_split(
+    train_eps, val_eps, test_eps = split_episodes(
         dataset,
-        lengths=[cfg.train_split, 1 - cfg.train_split],
+        [cfg.train_split, cfg.val_split, cfg.test_split],
         generator=rnd_gen,
+    )
+    train_set = windows_of(dataset, train_eps)
+    val_set = windows_of(dataset, val_eps)
+    # Тестовые эпизоды в обучении не участвуют вовсе: на них eval_wm.py
+    # считает success rate, поэтому список сохраняем рядом с чекпойнтами
+    ckpt_dir = Path(
+        swm.data.utils.get_cache_dir(sub_folder='checkpoints'),
+        cfg.output_model_name,
+    )
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    with open(ckpt_dir / 'split.json', 'w') as f:
+        json.dump(
+            {
+                'train': train_eps.tolist(),
+                'val': val_eps.tolist(),
+                'test': test_eps.tolist(),
+            },
+            f,
+        )
+    print(
+        f'Эпизодов: обучение {len(train_eps)}, валидация {len(val_eps)}, '
+        f'тест {len(test_eps)}; окон: обучение {len(train_set)}, '
+        f'валидация {len(val_set)}'
     )
 
     train = torch.utils.data.DataLoader(
