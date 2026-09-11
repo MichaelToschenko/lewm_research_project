@@ -40,10 +40,13 @@ class LeWM(nn.Module):
 
         return info
 
-    def predict(self, emb, act_emb):
+    def predict(self, emb, act_emb, last_only=False):
         """Predict next state embedding
         emb: (B, T, D)
         act_emb: (B, T, A_emb)
+        last_only: вызывающему нужна только последняя позиция. Causal
+            трансформер с AdaLN считает все позиции за один проход, поэтому
+            здесь флаг ничего не меняет; его использует LeWMActTok.
         """
         preds = self.predictor(emb, act_emb)
         preds = self.pred_proj(rearrange(preds, 'b t d -> (b t) d'))
@@ -115,7 +118,9 @@ class LeWM(nn.Module):
             lo = max(0, H + t - HS)
             emb_trunc = torch.stack(emb_list[lo:], dim=1)  # (BS, HS, D)
             act_trunc = all_act_emb[:, lo : H + t]  # (BS, HS, A_emb)
-            emb_list.append(self.predict(emb_trunc, act_trunc)[:, -1])
+            emb_list.append(
+                self.predict(emb_trunc, act_trunc, last_only=True)[:, -1]
+            )
 
         emb = torch.stack(emb_list, dim=1)  # (BS, H + T, D)
 
@@ -126,4 +131,41 @@ class LeWM(nn.Module):
         return info
 
 
-__all__ = ['LeWM']
+class LeWMActTok(LeWM):
+    """LeWM, у которого действие подаётся предиктору токеном, а не через AdaLN.
+
+    Предиктор — ActionTokenPredictor (VLWM, формула 4) при k = 1. Всё
+    остальное — энкодер, энкодер действий, проекторы, потери, rollout —
+    наследуется без изменений, поэтому разница в success rate относится
+    только к способу обуславливания на действие.
+
+    Контракт predict тот же, что у LeWM: на окно из T состояний выдаётся T
+    предсказаний, t-е — из состояний 0..t и действия t. У LeWM causal
+    трансформер даёт их за один проход; здесь каждое предсказание — своя
+    последовательность [s_0..s_t, e_t], и они считаются одним батчем из B·T
+    строк с разным числом состояний. Так обучение получает те же T слагаемых
+    потери с контекстом 1..T, что и у LeWM, и планировщик с укороченной
+    историей в начале эпизода не выходит из распределения обучения.
+    """
+
+    def predict(self, emb, act_emb, last_only=False):
+        """Predict next state embedding
+        emb: (B, T, D)
+        act_emb: (B, T, A_emb)
+        last_only: только предсказание из полного окна, (B, 1, D)
+        """
+        B, T, D = emb.shape
+        if last_only:
+            preds = self.predictor(emb, act_emb[:, -1:])  # (B, D)
+            return self.pred_proj(preds)[:, None]
+
+        # строка (b, t): состояния 0..t окна b и действие t
+        states = emb[:, None].expand(B, T, T, D).reshape(B * T, T, D)
+        actions = act_emb.reshape(B * T, 1, -1)
+        num_states = torch.arange(1, T + 1, device=emb.device).repeat(B)
+        preds = self.predictor(states, actions, num_states=num_states)
+        preds = self.pred_proj(preds)  # (B*T, D), как у LeWM — BatchNorm по B·T
+        return rearrange(preds, '(b t) d -> b t d', b=B)
+
+
+__all__ = ['LeWM', 'LeWMActTok']

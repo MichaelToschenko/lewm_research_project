@@ -292,3 +292,116 @@ class Predictor(nn.Module):
         x = self.dropout(x)
         x = self.transformer(x, c)
         return x
+
+
+class ActionTokenPredictor(nn.Module):
+    """Предиктор с действиями-токенами (VLWM, arXiv 2606.21775, формула 4).
+
+    В LeWM действие входит в каждый блок через AdaLN-модуляцию. Здесь оно
+    становится обычным токеном последовательности:
+
+        X = [s_{t-L+1}, ..., s_t, e_t, ..., e_{t+k-1}]
+
+    Сначала L состояний, потом k эмбеддингов действий, ведущих из момента t в
+    момент t + k. Трансформер causal, без AdaLN; предсказание ŝ_{t+k} читается
+    с выхода последнего токена. Токены состояний и действий различаются
+    аддитивными эмбеддингами типа, позиционный эмбеддинг один на всю
+    последовательность и общий для всех горизонтов. В этой работе k = 1 —
+    меняется только способ подачи действия, всё остальное как в LeWM.
+
+    Число состояний в батче может отличаться между строками: последовательности
+    выравниваются по правому краю нулями, и при causal-внимании хвост из
+    нулей на выход последнего настоящего токена не влияет.
+    """
+
+    def __init__(
+        self,
+        *,
+        num_frames,
+        depth,
+        heads,
+        mlp_dim,
+        input_dim,
+        hidden_dim,
+        output_dim=None,
+        dim_head=64,
+        dropout=0.0,
+        emb_dropout=0.0,
+        max_actions=1,
+    ):
+        super().__init__()
+        self.num_frames = num_frames  # L — верхняя граница числа состояний
+        self.max_actions = max_actions  # K_max — верхняя граница числа действий
+        self.input_dim = input_dim
+        self.hidden_dim = hidden_dim
+        self.output_dim = output_dim or input_dim
+        self.depth = depth
+        self.heads = heads
+        self.dim_head = dim_head
+        self.mlp_dim = mlp_dim
+        self.emb_dropout = emb_dropout
+        self.pos_embedding = nn.Parameter(
+            torch.randn(1, num_frames + max_actions, input_dim)
+        )
+        # эмбеддинги типа токена: 0 — состояние, 1 — действие
+        self.type_embedding = nn.Parameter(torch.randn(2, input_dim) * 0.02)
+        self.dropout = nn.Dropout(emb_dropout)
+        self.transformer = Transformer(
+            input_dim,
+            hidden_dim,
+            output_dim or input_dim,
+            depth,
+            heads,
+            dim_head,
+            mlp_dim,
+            dropout,
+            block_class=Block,
+        )
+
+    def forward(self, x, c, num_states=None):
+        """
+        x: (B, L, d) — состояния, для каждой строки настоящие первые num_states
+        c: (B, K, d) — эмбеддинги действий той же размерности, что состояния
+        num_states: (B,) — сколько состояний в строке настоящие; None = все L
+        Возвращает (B, d) — предсказание с выхода последнего токена.
+        """
+        B, L, d = x.shape
+        K = c.size(1)
+        assert c.size(-1) == d, (
+            f'эмбеддинг действия ({c.size(-1)}) должен совпадать по размерности '
+            f'с эмбеддингом состояния ({d})'
+        )
+        assert L <= self.num_frames and K <= self.max_actions, (
+            f'состояний {L} > {self.num_frames} или действий {K} > '
+            f'{self.max_actions}: позиционных эмбеддингов не хватит'
+        )
+        if num_states is None:
+            num_states = x.new_full((B,), L, dtype=torch.long)
+        n = num_states[:, None]  # (B, 1)
+
+        S = L + K
+        pos = torch.arange(S, device=x.device)[None]  # (1, S)
+        is_state = pos < n
+        is_action = (pos >= n) & (pos < n + K)
+
+        # состояние на позиции p — x[p], действие — c[p - n]; индексы вне
+        # диапазона обрезаются, эти позиции всё равно затираются
+        state_idx = pos.clamp(max=L - 1).expand(B, S)
+        action_idx = (pos - n).clamp(0, K - 1)
+        state_tok = x.gather(1, state_idx[..., None].expand(B, S, d))
+        action_tok = c.gather(1, action_idx[..., None].expand(B, S, d))
+
+        tokens = torch.where(
+            is_state[..., None],
+            state_tok + self.type_embedding[0],
+            torch.where(
+                is_action[..., None],
+                action_tok + self.type_embedding[1],
+                torch.zeros_like(state_tok),
+            ),
+        )
+        tokens = tokens + self.pos_embedding[:, :S]
+        tokens = self.dropout(tokens)
+        out = self.transformer(tokens)  # causal, см. Attention
+        last = (num_states + K - 1).long()
+        return out[torch.arange(B, device=x.device), last]
