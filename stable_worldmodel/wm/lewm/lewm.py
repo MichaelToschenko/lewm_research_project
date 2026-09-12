@@ -140,12 +140,16 @@ class LeWMActTok(LeWM):
     только к способу обуславливания на действие.
 
     Контракт predict тот же, что у LeWM: на окно из T состояний выдаётся T
-    предсказаний, t-е — из состояний 0..t и действия t. У LeWM causal
-    трансформер даёт их за один проход; здесь каждое предсказание — своя
-    последовательность [s_0..s_t, e_t], и они считаются одним батчем из B·T
-    строк с разным числом состояний. Так обучение получает те же T слагаемых
-    потери с контекстом 1..T, что и у LeWM, и планировщик с укороченной
-    историей в начале эпизода не выходит из распределения обучения.
+    предсказаний, t-е — из состояний 0..t и действий по t включительно. У LeWM
+    causal трансформер даёт их за один проход; здесь каждое предсказание —
+    своя последовательность, и они считаются одним батчем из B·T строк с
+    разным числом состояний. Так обучение получает те же T слагаемых потери с
+    контекстом 1..T, что и у LeWM, и планировщик с укороченной историей в
+    начале эпизода не выходит из распределения обучения.
+
+    Сколько действий видит строка, задаёт раскладка предиктора: при
+    ``'blocked'`` только действие t, при ``'interleaved'`` все действия 0..t,
+    как у LeWM. Подробности — в ActionTokenPredictor.
     """
 
     def predict(self, emb, act_emb, last_only=False):
@@ -155,13 +159,22 @@ class LeWMActTok(LeWM):
         last_only: только предсказание из полного окна, (B, 1, D)
         """
         B, T, D = emb.shape
+        interleaved = getattr(self.predictor, 'layout', 'blocked') == 'interleaved'
+
         if last_only:
-            preds = self.predictor(emb, act_emb[:, -1:])  # (B, D)
+            # при чередовании нужны действия всех кадров контекста, при
+            # блочной раскладке — только выходящее из текущего кадра
+            acts = act_emb if interleaved else act_emb[:, -1:]
+            preds = self.predictor(emb, acts)  # (B, D)
             return self.pred_proj(preds)[:, None]
 
-        # строка (b, t): состояния 0..t окна b и действие t
+        # строка (b, t): состояния 0..t окна b; действия — см. раскладку
         states = emb[:, None].expand(B, T, T, D).reshape(B * T, T, D)
-        actions = act_emb.reshape(B * T, 1, -1)
+        if interleaved:
+            A = act_emb.size(-1)
+            actions = act_emb[:, None].expand(B, T, T, A).reshape(B * T, T, A)
+        else:
+            actions = act_emb.reshape(B * T, 1, -1)
         num_states = torch.arange(1, T + 1, device=emb.device).repeat(B)
         preds = self.predictor(states, actions, num_states=num_states)
         preds = self.pred_proj(preds)  # (B*T, D), как у LeWM — BatchNorm по B·T

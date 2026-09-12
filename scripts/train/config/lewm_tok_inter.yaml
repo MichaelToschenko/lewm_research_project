@@ -1,0 +1,26 @@
+# LeWM с чередующимися токенами состояний и действий (VLWM, arXiv 2606.21775,
+# прочтение по введению стр. 2) при k = 1:
+#
+#   X = [s_{t-2}, e_{t-2}, s_{t-1}, e_{t-1}, s_t, e_t]
+#
+# В отличие от lewm_tok.yaml (формула 4, только будущее действие) модель видит
+# ту же историю действий, что и базовый LeWM через AdaLN. Разница остаётся
+# ровно в механизме подачи, поэтому сравнение с lewm_pusht_10ep измеряет
+# именно обуславливание, а не объём информации.
+#
+# Всё остальное берётся из lewm.yaml без изменений.
+#
+#   python scripts/train/lewm.py --config-name=lewm_tok_inter trainer.max_epochs=10
+
+defaults:
+  - lewm
+  - _self_
+
+output_model_name: lewm_tok_inter
+
+model:
+  _target_: stable_worldmodel.wm.lewm.LeWMActTok
+  predictor:
+    _target_: stable_worldmodel.wm.lewm.module.ActionTokenPredictor
+    layout: interleaved
+    max_actions: 1
