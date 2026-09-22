@@ -11,9 +11,18 @@ class LeWM(nn.Module):
         action_encoder,
         projector=None,
         pred_proj=None,
+        regime='iterative',
         **kwargs,
     ):
         super().__init__()
+
+        # Режим предсказания (абляция 2×2): 'iterative' — по одному шагу с
+        # авторегрессивной раскаткой, 'parallel' — K шагов одним проходом.
+        # Параметр явный намеренно: **kwargs проглотил бы опечатку в конфиге
+        # молча, и прогон обучился бы не той целью.
+        if regime not in ('iterative', 'parallel'):
+            raise ValueError(f'неизвестный режим предсказания: {regime}')
+        self.regime = regime
 
         self.encoder = encoder
         self.predictor = predictor
@@ -53,28 +62,27 @@ class LeWM(nn.Module):
         preds = rearrange(preds, '(b t) d -> b t d', b=emb.size(0))
         return preds
 
+    def predict_parallel(self, ctx_emb, fut_act_emb, num_states=None):
+        """K шагов одним проходом: (B, L, D), (B, ·, A_emb) -> (B, K, D).
+
+        У AdaLN-предиктора это ячейка D абляции, пока не реализована.
+        """
+        raise NotImplementedError(
+            'параллельный режим есть только у LeWMActTok'
+        )
+
     ####################
     ## Inference only ##
     ####################
 
-    def rollout(self, info, action_sequence, history_size: int = None):
-        """Rollout the model given an initial info dict and action sequence.
-        pixels: (B, S, H, C, h, w) — H context frames (block timesteps)
-        action_sequence: (B, S, T, action_dim) — strictly-future candidates
-        info['action_history']: (B, S, H - 1, action_dim) — executed action
-            blocks between the context frames (required when H > 1)
-         - S is the number of action plan samples
-         - T is the planning horizon
-        Returns ``info`` with ``predicted_emb`` of shape (B, S, H + T, D);
-        the first H entries are the encoded context frames.
+    def _rollout_inputs(self, info, action_sequence):
+        """Общая подготовка раскатки для обоих режимов.
 
-        info['pixels']          (B, S, H, C, h, w)   контекст (реальные кадры)
-        info['action_history']  (B, S, H-1, A)       действия МЕЖДУ контекстными кадрами
-        action_sequence         (B, S, T, A)         кандидаты — то, что оптимизирует солвер
+        Проверяет историю действий, пишет info['action'], кодирует контекст
+        (если эмбеддинги ещё не посчитаны) и действия, схлопывает (b s).
+        Возвращает emb_init (BS, H, D), all_act_emb (BS, H - 1 + T, A_emb),
+        где индекс k — блок, выходящий из кадра k, и размеры H, B, S, T.
         """
-        if history_size is None:
-            history_size = getattr(self.predictor, 'num_frames', 3)
-
         assert 'pixels' in info, 'pixels not in info_dict'
         H = info['pixels'].size(2)
         B, S, T = action_sequence.shape[:3]
@@ -109,20 +117,55 @@ class LeWM(nn.Module):
         all_act_emb = self.action_encoder(
             torch.cat([act_past_flat, act_cand_flat], dim=1)
         )  # (BS, H - 1 + T, A_emb); index k = block leaving frame k
+        return emb_init, all_act_emb, H, B, S, T
 
-        # rollout predictor autoregressively, one step per candidate
-        # emb_list holds individual (BS, D) frames, each with its own grad_fn
+    def rollout(self, info, action_sequence, history_size: int = None):
+        """Rollout the model given an initial info dict and action sequence.
+        pixels: (B, S, H, C, h, w) — H context frames (block timesteps)
+        action_sequence: (B, S, T, action_dim) — strictly-future candidates
+        info['action_history']: (B, S, H - 1, action_dim) — executed action
+            blocks between the context frames (required when H > 1)
+         - S is the number of action plan samples
+         - T is the planning horizon
+        Returns ``info`` with ``predicted_emb`` of shape (B, S, H + T, D);
+        the first H entries are the encoded context frames.
+
+        info['pixels']          (B, S, H, C, h, w)   контекст (реальные кадры)
+        info['action_history']  (B, S, H-1, A)       действия МЕЖДУ контекстными кадрами
+        action_sequence         (B, S, T, A)         кандидаты — то, что оптимизирует солвер
+        """
+        if history_size is None:
+            history_size = getattr(self.predictor, 'num_frames', 3)
+
+        emb_init, all_act_emb, H, B, S, T = self._rollout_inputs(
+            info, action_sequence
+        )
         HS = history_size
-        emb_list = list(emb_init.unbind(dim=1))  # H tensors of shape (BS, D)
-        for t in range(T):
-            lo = max(0, H + t - HS)
-            emb_trunc = torch.stack(emb_list[lo:], dim=1)  # (BS, HS, D)
-            act_trunc = all_act_emb[:, lo : H + t]  # (BS, HS, A_emb)
-            emb_list.append(
-                self.predict(emb_trunc, act_trunc, last_only=True)[:, -1]
-            )
 
-        emb = torch.stack(emb_list, dim=1)  # (BS, H + T, D)
+        if getattr(self, 'regime', 'iterative') == 'parallel':
+            # один проход: последние HS кадров контекста и все T кандидатов.
+            # Какие действия нужны, решает раскладка предиктора: при
+            # чередовании — прошлые между кадрами контекста плюс будущие,
+            # при блочной — только будущие
+            L = min(H, HS)
+            ctx = emb_init[:, H - L :]  # (BS, L, D)
+            interleaved = getattr(self.predictor, 'layout', '') == 'interleaved'
+            acts = all_act_emb[:, H - L :] if interleaved else all_act_emb[:, H - 1 :]
+            preds = self.predict_parallel(ctx, acts)  # (BS, T, D)
+            emb = torch.cat([emb_init, preds], dim=1)  # (BS, H + T, D)
+        else:
+            # rollout predictor autoregressively, one step per candidate
+            # emb_list holds individual (BS, D) frames, each with its own grad_fn
+            emb_list = list(emb_init.unbind(dim=1))  # H tensors of shape (BS, D)
+            for t in range(T):
+                lo = max(0, H + t - HS)
+                emb_trunc = torch.stack(emb_list[lo:], dim=1)  # (BS, HS, D)
+                act_trunc = all_act_emb[:, lo : H + t]  # (BS, HS, A_emb)
+                emb_list.append(
+                    self.predict(emb_trunc, act_trunc, last_only=True)[:, -1]
+                )
+
+            emb = torch.stack(emb_list, dim=1)  # (BS, H + T, D)
 
         # unflatten batch and sample dimensions
         pred_rollout = rearrange(emb, '(b s) ... -> b s ...', b=B, s=S)
@@ -150,6 +193,16 @@ class LeWMActTok(LeWM):
     Сколько действий видит строка, задаёт раскладка предиктора: при
     ``'blocked'`` только действие t, при ``'interleaved'`` все действия 0..t,
     как у LeWM. Подробности — в ActionTokenPredictor.
+
+    Режим ``regime='parallel'`` (ячейка C абляции 2×2, VLWM без curriculum):
+    предиктор получает контекст и K = ``max_actions`` токенов будущих
+    действий и за один проход выдаёт K латентов, обучение — MSE по всем K
+    (``predict_parallel_train``), при планировании ``rollout`` делает один
+    вызов вместо K. Обучающие строки те же, что в итеративном режиме:
+    контексты 1..H на окно, поэтому первый план эпизода с одним кадром
+    остаётся в распределении обучения. Выход на позиции первого будущего
+    действия causal-маской отрезан от остальных, так что C с одним токеном —
+    в точности B, а C целиком — B плюс члены потери на шаги 2..K.
     """
 
     def predict(self, emb, act_emb, last_only=False):
@@ -179,6 +232,52 @@ class LeWMActTok(LeWM):
         preds = self.predictor(states, actions, num_states=num_states)
         preds = self.pred_proj(preds)  # (B*T, D), как у LeWM — BatchNorm по B·T
         return rearrange(preds, '(b t) d -> b t d', b=B)
+
+    def predict_parallel(self, ctx_emb, fut_act_emb, num_states=None):
+        """K будущих латентов одним проходом.
+
+        ctx_emb: (B, L, D) — контекст; fut_act_emb — эмбеддинги действий в
+        контракте раскладки (blocked: K будущих; interleaved: L - 1 прошлых
+        и K будущих). Возвращает (B, K, D).
+        """
+        B = ctx_emb.size(0)
+        preds = self.predictor(
+            ctx_emb, fut_act_emb, num_states=num_states, all_actions=True
+        )  # (B, K, D)
+        preds = self.pred_proj(rearrange(preds, 'b k d -> (b k) d'))
+        return rearrange(preds, '(b k) d -> b k d', b=B)
+
+    def predict_parallel_train(self, emb, act_emb, history_size, num_preds):
+        """Обучающие строки параллельного режима.
+
+        emb, act_emb: (B, T, ·) — окно из T >= H + K кадров и действий, где
+        действие t ведёт из кадра t в t + 1. На окно строится H строк с
+        контекстом n = 1..H: состояния z_0..z_{n-1}, будущие действия
+        e_{n-1}..e_{n+K-2}, цели z_n..z_{n+K-1}. При чередовании строка
+        получает все действия окна e_0..e_{H+K-2}, предиктор выбирает нужные
+        по num_states; при блочной раскладке — только свои K будущих.
+        Возвращает preds и targets формы (B, H, K, D).
+        """
+        B, T, D = emb.shape
+        H, K = history_size, num_preds
+        assert T >= H + K, f'окно {T} короче H + K = {H + K}'
+        dev = emb.device
+        n = torch.arange(1, H + 1, device=dev)  # (H,) состояний в строке
+        j = torch.arange(K, device=dev)  # (K,) глубина предсказания
+
+        states = emb[:, None, :H].expand(B, H, H, D).reshape(B * H, H, D)
+        if getattr(self.predictor, 'layout', 'blocked') == 'interleaved':
+            A = act_emb.size(-1)
+            acts = act_emb[:, : H - 1 + K]  # e_0..e_{H+K-2}, одни на все строки
+            actions = acts[:, None].expand(B, H, -1, A).reshape(B * H, -1, A)
+        else:
+            act_idx = n[:, None] - 1 + j[None]  # (H, K): e_{n-1}..e_{n+K-2}
+            actions = act_emb[:, act_idx].reshape(B * H, K, -1)
+        targets = emb[:, n[:, None] + j[None]]  # (B, H, K, D): z_n..z_{n+K-1}
+        num_states = n.repeat(B)  # 1..H, 1..H, ... — порядок как в predict
+
+        preds = self.predict_parallel(states, actions, num_states=num_states)
+        return preds.view(B, H, K, D), targets
 
 
 __all__ = ['LeWM', 'LeWMActTok']

@@ -154,14 +154,27 @@ def lejepa_forward(self, batch, stage, cfg, img_preprocessor):
     emb = output['emb']  # (B, T, D)
     act_emb = output['act_emb']
 
-    ctx_emb = emb[:, :ctx_len]
-    ctx_act = act_emb[:, :ctx_len]
+    if getattr(self.model, 'regime', 'iterative') == 'parallel':
+        # Ячейка C абляции 2×2: K = num_preds шагов одним проходом, окно из
+        # H + K кадров, строки с контекстом 1..H. Ошибка считается по всем
+        # H·K членам и дополнительно по каждой глубине j — эти ключи
+        # содержат 'loss' и уходят в metrics.csv вместе с остальными
+        preds, tgts = self.model.predict_parallel_train(
+            emb, act_emb, ctx_len, n_preds
+        )
+        err = (preds - tgts).pow(2).mean(dim=(0, 1, 3))  # (K,) по глубине
+        output['pred_loss'] = err.mean()
+        for j in range(n_preds):
+            output[f'pred_loss_k{j + 1}'] = err[j]
+    else:
+        ctx_emb = emb[:, :ctx_len]
+        ctx_act = act_emb[:, :ctx_len]
 
-    tgt_emb = emb[:, n_preds:]  # label
-    pred_emb = self.model.predict(ctx_emb, ctx_act)  # pred
+        tgt_emb = emb[:, n_preds:]  # label
+        pred_emb = self.model.predict(ctx_emb, ctx_act)  # pred
 
-    # LeWM loss
-    output['pred_loss'] = (pred_emb - tgt_emb).pow(2).mean()
+        # LeWM loss
+        output['pred_loss'] = (pred_emb - tgt_emb).pow(2).mean()
     output['sigreg_loss'] = self.sigreg(emb.transpose(0, 1))
     output['loss'] = output['pred_loss'] + lambd * output['sigreg_loss']
 
@@ -254,6 +267,13 @@ def run(cfg):
     ##############################
 
     world_model = hydra.utils.instantiate(cfg.model) # На выходе nn.Module с предиктором и энкодером
+    if cfg.get('encoder_grad_ckpt', False):
+        # Окна из 8 кадров удваивают активации энкодера; checkpointing
+        # пересчитывает их на обратном проходе. Математика та же, батч и
+        # гиперпараметры не меняются, цена — около трети времени шага
+        world_model.encoder.gradient_checkpointing_enable(
+            gradient_checkpointing_kwargs={'use_reentrant': False}
+        )
 
     total_steps = cfg.trainer.max_epochs * len(train)
     optimizers = {

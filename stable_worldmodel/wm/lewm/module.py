@@ -299,36 +299,38 @@ class ActionTokenPredictor(nn.Module):
 
     В LeWM действие входит в каждый блок через AdaLN-модуляцию. Здесь оно
     становится обычным токеном последовательности. Статья описывает раскладку
-    двумя несовместимыми способами, и поддержаны обе:
+    двумя несовместимыми способами, и поддержаны обе; K = ``max_actions`` —
+    число будущих действий, на которые предиктор обусловлен за один проход.
 
     ``layout='blocked'`` — буквально формула (4) со стр. 5::
 
-        X = [s_{t-L+1}, ..., s_t, e_t, ..., e_{t+k-1}]
+        X = [s_{t-L+1}, ..., s_t, e_t, ..., e_{t+K-1}]
 
-    Сначала L состояний, потом k действий, ведущих из t в t + k. Действия,
+    Сначала L состояний, потом K действий, ведущих из t в t + K. Действия,
     приведшие к переходам внутри истории, в последовательность не входят,
-    поэтому при k = 1 модель обусловлена ровно на одно действие — против трёх
+    поэтому при K = 1 модель обусловлена ровно на одно действие — против трёх
     у LeWM, где AdaLN модулирует каждую позицию своим действием. Сравнение при
     такой раскладке меряет не механизм подачи, а объём поданной информации.
 
     ``layout='interleaved'`` — прочтение по введению (стр. 2), где сказано
     «interleaves action and state tokens within a single sequence»::
 
-        X = [s_{t-L+1}, e_{t-L+1}, ..., s_{t-1}, e_{t-1}, s_t, e_t]
+        X = [s_{t-L+1}, e_{t-L+1}, ..., s_{t-1}, e_{t-1}, s_t, e_t, ..., e_{t+K-1}]
 
-    Каждому состоянию сопоставлено выходящее из него действие, так что модель
-    видит ту же историю действий, что и LeWM, и разница остаётся ровно в
-    механизме подачи. Поддержан только k = 1: при k > 1 это уже не абляция
-    обуславливания, а полный метод статьи.
+    Каждому состоянию сопоставлено выходящее из него действие, а за последним
+    состоянием идут все K будущих действий; модель видит ту же историю
+    действий, что и LeWM, и разница остаётся ровно в механизме подачи. При
+    K = 1 это в точности абляция обуславливания, при K > 1 — параллельное
+    предсказание K шагов (ячейка C абляции 2×2).
 
     Общее для обеих раскладок: трансформер causal, без AdaLN; предсказание
-    читается с выхода последнего токена; состояния и действия различаются
-    обучаемыми аддитивными эмбеддингами типа; позиционный эмбеддинг один на
-    всю последовательность.
+    ŝ_{t+j} читается с выхода токена e_{t+j-1}; состояния и действия
+    различаются обучаемыми аддитивными эмбеддингами типа; позиционный
+    эмбеддинг один на всю последовательность.
 
     Число состояний в строке батча может быть меньше L: последовательности
     выравниваются по правому краю нулями, и при causal-внимании хвост на
-    выход последнего настоящего токена не влияет.
+    выходы настоящих токенов не влияет.
     """
 
     def __init__(
@@ -350,14 +352,9 @@ class ActionTokenPredictor(nn.Module):
         super().__init__()
         if layout not in ('blocked', 'interleaved'):
             raise ValueError(f'неизвестная раскладка: {layout}')
-        if layout == 'interleaved' and max_actions != 1:
-            raise ValueError(
-                'чередующаяся раскладка поддержана только при k = 1, '
-                f'а max_actions={max_actions}'
-            )
         self.layout = layout
         self.num_frames = num_frames  # L — верхняя граница числа состояний
-        self.max_actions = max_actions  # K_max — верхняя граница числа действий
+        self.max_actions = max_actions  # K — число будущих действий
         self.input_dim = input_dim
         self.hidden_dim = hidden_dim
         self.output_dim = output_dim or input_dim
@@ -366,10 +363,12 @@ class ActionTokenPredictor(nn.Module):
         self.dim_head = dim_head
         self.mlp_dim = mlp_dim
         self.emb_dropout = emb_dropout
+        # blocked: L состояний + K действий; interleaved: L состояний, L - 1
+        # прошлых действий и K будущих (при K = 1 это прежние 2L)
         seq_len = (
             num_frames + max_actions
             if layout == 'blocked'
-            else 2 * num_frames
+            else 2 * num_frames - 1 + max_actions
         )
         self.pos_embedding = nn.Parameter(
             torch.randn(1, seq_len, input_dim)
@@ -390,7 +389,11 @@ class ActionTokenPredictor(nn.Module):
         )
 
     def _blocked(self, x, c, n, L, K, d, B):
-        """Раскладка формулы (4): [состояния..., действия...]."""
+        """Раскладка формулы (4): [состояния..., K будущих действий].
+
+        c — только K будущих действий. Позиции будущих действий строки с n
+        состояниями: n .. n + K - 1.
+        """
         S = L + K
         pos = torch.arange(S, device=x.device)[None]  # (1, S)
         is_state = pos < n
@@ -399,32 +402,44 @@ class ActionTokenPredictor(nn.Module):
         # диапазона обрезаются, эти позиции всё равно затираются
         state_idx = pos.clamp(max=L - 1).expand(B, S)
         action_idx = (pos - n).clamp(0, K - 1)
-        last = (n[:, 0] + K - 1).long()
-        return S, is_state, is_action, state_idx, action_idx, last
+        future = n + torch.arange(K, device=x.device)[None]  # (B, K)
+        return S, is_state, is_action, state_idx, action_idx, future
 
     def _interleaved(self, x, c, n, L, K, d, B):
-        """Чередование: [s_0, e_0, s_1, e_1, ...], k = 1."""
-        S = 2 * L
-        pos = torch.arange(S, device=x.device)[None]  # (1, S)
-        live = pos < 2 * n
-        is_state = live & (pos % 2 == 0)
-        is_action = live & (pos % 2 == 1)
-        # пара (состояние, действие) с индексом p // 2
-        idx = (pos // 2).clamp(max=L - 1).expand(B, S)
-        last = (2 * n[:, 0] - 1).long()
-        return S, is_state, is_action, idx, idx.clamp(max=K - 1), last
+        """Чередование: [s_0, e_0, ..., s_{n-1}, e_{n-1}, e_n, ..., e_{n+K-2}].
 
-    def forward(self, x, c, num_states=None):
+        c — все действия окна от e_0, длина L - 1 + K. В строке с n
+        состояниями настоящих токенов 2n - 1 + K: до позиции 2n чётные —
+        состояние p // 2, нечётные — действие (p - 1) // 2; дальше — действие
+        p - n. На позиции 2n - 1 обе формулы дают e_{n-1}. Позиции будущих
+        действий: 2n - 1 .. 2n + K - 2.
+        """
+        S = 2 * L - 1 + K
+        pos = torch.arange(S, device=x.device)[None]  # (1, S)
+        live = pos < 2 * n - 1 + K
+        is_state = live & (pos < 2 * n) & (pos % 2 == 0)
+        is_action = live & ~is_state
+        state_idx = (pos // 2).clamp(max=L - 1).expand(B, S)
+        action_idx = torch.where(pos < 2 * n, (pos - 1) // 2, pos - n)
+        action_idx = action_idx.clamp(0, c.size(1) - 1)
+        future = 2 * n - 1 + torch.arange(K, device=x.device)[None]  # (B, K)
+        return S, is_state, is_action, state_idx, action_idx, future
+
+    def forward(self, x, c, num_states=None, all_actions=False):
         """
         x: (B, L, d) — состояния, в строке настоящие первые num_states
-        c: (B, K, d) — эмбеддинги действий той же размерности, что состояния.
-            При ``layout='interleaved'`` это по действию на состояние, K = L;
-            при ``'blocked'`` — k будущих действий.
+        c: эмбеддинги действий той же размерности, что состояния.
+            ``blocked``: (B, K, d) — K будущих действий;
+            ``interleaved``: (B, L - 1 + K, d) — все действия окна от e_0
+            (L - 1 прошлых и K будущих; при K = 1 это по действию на
+            состояние, как раньше).
         num_states: (B,) — сколько состояний в строке настоящие; None = все L
-        Возвращает (B, d) — предсказание с выхода последнего токена.
+        all_actions: вернуть выходы со всех K позиций будущих действий,
+            (B, K, d_out), — параллельное предсказание K шагов.
+        Возвращает (B, d_out) — предсказание с последнего настоящего токена,
+        либо (B, K, d_out) при all_actions.
         """
         B, L, d = x.shape
-        K = c.size(1)
         assert c.size(-1) == d, (
             f'эмбеддинг действия ({c.size(-1)}) должен совпадать по размерности '
             f'с эмбеддингом состояния ({d})'
@@ -433,21 +448,23 @@ class ActionTokenPredictor(nn.Module):
             f'состояний {L} > {self.num_frames}: позиционных эмбеддингов не хватит'
         )
         if self.layout == 'blocked':
+            K = c.size(1)
             assert K <= self.max_actions, (
                 f'действий {K} > {self.max_actions}: '
                 'позиционных эмбеддингов не хватит'
             )
         else:
-            assert K == L, (
-                f'при чередовании нужно по действию на состояние: '
-                f'состояний {L}, действий {K}'
+            K = c.size(1) - (L - 1)
+            assert 1 <= K <= self.max_actions, (
+                f'при чередовании нужно L - 1 + K действий, 1 <= K <= '
+                f'{self.max_actions}: состояний {L}, действий {c.size(1)}'
             )
         if num_states is None:
             num_states = x.new_full((B,), L, dtype=torch.long)
         n = num_states[:, None]  # (B, 1)
 
         build = self._blocked if self.layout == 'blocked' else self._interleaved
-        S, is_state, is_action, state_idx, action_idx, last = build(
+        S, is_state, is_action, state_idx, action_idx, future = build(
             x, c, n, L, K, d, B
         )
 
@@ -466,4 +483,10 @@ class ActionTokenPredictor(nn.Module):
         tokens = tokens + self.pos_embedding[:, :S]
         tokens = self.dropout(tokens)
         out = self.transformer(tokens)  # causal, см. Attention
-        return out[torch.arange(B, device=x.device), last]
+        # паддинг справа и causal-внимание: выходы настоящих токенов от
+        # хвоста не зависят, читать можно любую из K позиций будущих действий
+        if all_actions:
+            return out.gather(
+                1, future[..., None].expand(B, K, out.size(-1))
+            )
+        return out[torch.arange(B, device=x.device), future[:, -1]]

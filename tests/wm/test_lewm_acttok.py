@@ -124,14 +124,22 @@ def test_past_actions_reach_readout_only_when_interleaved():
 
 
 def test_interleaved_rejects_wrong_action_count():
-    pred = _predictor('interleaved')
-    with pytest.raises(AssertionError, match='по действию на состояние'):
+    """При чередовании нужно L - 1 прошлых и 1..K будущих действий."""
+    pred = _predictor('interleaved')  # K = 1: ровно L действий
+    with pytest.raises(AssertionError, match='L - 1 \\+ K'):
         pred(torch.randn(B, T, D), torch.randn(B, 1, D))
+    with pytest.raises(AssertionError, match='L - 1 \\+ K'):
+        pred(torch.randn(B, T, D), torch.randn(B, T + 1, D))
 
 
-def test_interleaved_rejects_multi_step():
-    with pytest.raises(ValueError, match='k = 1'):
-        _predictor('interleaved', max_actions=3)
+def test_interleaved_k1_layout_unchanged():
+    """Регрессия для чекпойнта B-чередования: при K = 1 таблица позиций
+    прежней длины 2L и предсказание не зависит от паддинга."""
+    pred = _predictor('interleaved')
+    assert pred.pos_embedding.shape[1] == 2 * T
+    x, c = torch.randn(B, T, D), torch.randn(B, T, D)
+    out = pred(x, c)
+    torch.testing.assert_close(pred(x, c, all_actions=True)[:, 0], out)
 
 
 def test_unknown_layout_rejected():
@@ -269,3 +277,286 @@ def test_lewm_base_predict_accepts_last_only():
     torch.testing.assert_close(
         model.predict(emb, act, last_only=True), model.predict(emb, act)
     )
+
+
+##########################################################
+## Параллельный режим: K будущих действий одним проходом ##
+##########################################################
+
+K = 5
+W = T + K  # окно: H кадров контекста + K целей
+
+
+def _predictor_k(layout):
+    return _predictor(layout, max_actions=K)
+
+
+def _actions_k(layout, n_states):
+    """Контракт c для K будущих: blocked — K, interleaved — n_states-1+K."""
+    n_act = K if layout == 'blocked' else n_states - 1 + K
+    return torch.randn(B, n_act, D)
+
+
+def _model_k(layout, regime='parallel'):
+    torch.manual_seed(0)
+    return LeWMActTok(
+        encoder=nn.Identity(),
+        predictor=_predictor_k(layout),
+        action_encoder=Embedder(input_dim=A, smoothed_dim=A, emb_dim=D),
+        regime=regime,
+    ).eval()
+
+
+@pytest.mark.parametrize('layout', LAYOUTS)
+def test_all_actions_shape_and_last_matches_readout(layout):
+    pred = _predictor_k(layout)
+    x, c = torch.randn(B, T, D), _actions_k(layout, T)
+    out = pred(x, c, all_actions=True)
+    assert out.shape == (B, K, D)
+    torch.testing.assert_close(out[:, -1], pred(x, c))
+
+
+@pytest.mark.parametrize('layout', LAYOUTS)
+def test_all_actions_ignores_padding(layout):
+    """Строка с n < L состояниями даёт те же K выходов, что и без паддинга."""
+    pred = _predictor_k(layout)
+    x, c = torch.randn(B, T, D), _actions_k(layout, T)
+    for n in range(1, T + 1):
+        padded = pred(x, c, num_states=torch.full((B,), n), all_actions=True)
+        c_n = c if layout == 'blocked' else c[:, : n - 1 + K]
+        exact = pred(x[:, :n], c_n, all_actions=True)
+        torch.testing.assert_close(padded, exact, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize('layout', LAYOUTS)
+def test_all_actions_causal_in_future_actions(layout):
+    """Выход j зависит от будущих действий 0..j и не зависит от j+1.."""
+    pred = _predictor_k(layout)
+    x, c = torch.randn(B, T, D), _actions_k(layout, T)
+    base = pred(x, c, all_actions=True)
+    first_future = 0 if layout == 'blocked' else T - 1
+    for jj in range(K - 1):
+        c2 = c.clone()
+        c2[:, first_future + jj + 1 :] = torch.randn_like(c2[:, first_future + jj + 1 :])
+        out = pred(x, c2, all_actions=True)
+        torch.testing.assert_close(out[:, : jj + 1], base[:, : jj + 1])
+        assert not torch.allclose(out[:, jj + 1], base[:, jj + 1])
+
+
+@pytest.mark.parametrize('layout', LAYOUTS)
+def test_all_actions_causal_in_states(layout):
+    pred = _predictor_k(layout)
+    x, c = torch.randn(B, T, D), _actions_k(layout, T)
+    n = torch.full((B,), 2)
+    base = pred(x, c, num_states=n, all_actions=True)
+    x2 = x.clone()
+    x2[:, 2] = torch.randn(B, D)
+    torch.testing.assert_close(pred(x2, c, num_states=n, all_actions=True), base)
+
+
+@pytest.mark.parametrize('layout', LAYOUTS)
+def test_first_future_output_equals_single_action_predictor(layout):
+    """Тождество C↔B на уровне предиктора: выход первого будущего действия
+    равен выходу того же предиктора с одним будущим действием."""
+    pred = _predictor_k(layout)
+    x, c = torch.randn(B, T, D), _actions_k(layout, T)
+    for n in range(1, T + 1):
+        ns = torch.full((B,), n)
+        full = pred(x, c, num_states=ns, all_actions=True)[:, 0]
+        n_keep = 1 if layout == 'blocked' else T - 1 + 1
+        single = pred(x, c[:, :n_keep], num_states=ns)
+        torch.testing.assert_close(full, single, atol=1e-5, rtol=1e-5)
+
+
+def test_interleaved_past_actions_matter_in_parallel():
+    """При чередовании прошлое действие e_0 влияет на все K выходов."""
+    pred = _predictor_k('interleaved')
+    x, c = torch.randn(B, T, D), _actions_k('interleaved', T)
+    base = pred(x, c, all_actions=True)
+    c2 = c.clone()
+    c2[:, 0] = torch.randn(B, D)
+    out = pred(x, c2, all_actions=True)
+    for jj in range(K):
+        assert not torch.allclose(out[:, jj], base[:, jj])
+
+
+def test_too_many_future_actions_rejected():
+    pred = _predictor_k('interleaved')
+    with pytest.raises(AssertionError, match='позиционных|L - 1'):
+        pred(torch.randn(B, T, D), torch.randn(B, T - 1 + K + 1, D))
+    pred = _predictor_k('blocked')
+    with pytest.raises(AssertionError, match='позиционных'):
+        pred(torch.randn(B, T, D), torch.randn(B, K + 1, D))
+
+
+# --- модель -------------------------------------------------------------
+
+
+@pytest.mark.parametrize('layout', LAYOUTS)
+def test_predict_parallel_shape(layout):
+    model = _model_k(layout)
+    ctx = torch.randn(B, T, D)
+    assert model.predict_parallel(ctx, _actions_k(layout, T)).shape == (B, K, D)
+    ctx1 = torch.randn(B, 1, D)
+    assert model.predict_parallel(ctx1, _actions_k(layout, 1)).shape == (B, K, D)
+
+
+@pytest.mark.parametrize('layout', LAYOUTS)
+def test_predict_parallel_train_rows_and_targets(layout):
+    model = _model_k(layout)
+    emb = torch.randn(B, W, D)
+    act_emb = model.action_encoder(torch.randn(B, W, A))
+    preds, tgts = model.predict_parallel_train(emb, act_emb, T, K)
+    assert preds.shape == (B, T, K, D) and tgts.shape == (B, T, K, D)
+    for n in range(1, T + 1):
+        for jj in range(K):
+            torch.testing.assert_close(tgts[:, n - 1, jj], emb[:, n + jj])
+    with pytest.raises(AssertionError, match='короче'):
+        model.predict_parallel_train(emb[:, : W - 1], act_emb[:, : W - 1], T, K)
+
+
+@pytest.mark.parametrize('layout', LAYOUTS)
+def test_predict_parallel_train_j1_matches_iterative_predict(layout):
+    """C = B + члены на шаги 2..K: предсказания глубины 1 совпадают с
+    predict итеративного режима на том же окне (eval-режим, BatchNorm
+    по бегущим статистикам)."""
+    model = _model_k(layout)
+    emb = torch.randn(B, W, D)
+    act_emb = model.action_encoder(torch.randn(B, W, A))
+    preds, _ = model.predict_parallel_train(emb, act_emb, T, K)
+    iterative = model.predict(emb[:, :T], act_emb[:, :T])  # (B, T, D)
+    torch.testing.assert_close(preds[:, :, 0], iterative, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize('layout', LAYOUTS)
+def test_predict_parallel_train_action_window(layout):
+    """Граничное действие a_7 не используется; a_6 влияет только на строку
+    с полным контекстом (её последняя глубина)."""
+    model = _model_k(layout)
+    emb = torch.randn(B, W, D)
+    act = torch.randn(B, W, A)
+    base, _ = model.predict_parallel_train(emb, model.action_encoder(act), T, K)
+
+    act2 = act.clone()
+    act2[:, W - 1] = torch.randn(B, A)
+    out, _ = model.predict_parallel_train(emb, model.action_encoder(act2), T, K)
+    torch.testing.assert_close(out, base)
+
+    act3 = act.clone()
+    act3[:, W - 2] = torch.randn(B, A)  # e_6: только строка n=3, глубина 5
+    out, _ = model.predict_parallel_train(emb, model.action_encoder(act3), T, K)
+    torch.testing.assert_close(out[:, : T - 1], base[:, : T - 1])
+    torch.testing.assert_close(out[:, T - 1, : K - 1], base[:, T - 1, : K - 1])
+    assert not torch.allclose(out[:, T - 1, K - 1], base[:, T - 1, K - 1])
+
+
+@pytest.mark.parametrize('layout', LAYOUTS)
+def test_rollout_parallel_shape_and_context(layout):
+    model = _model_k(layout)
+    S = 2
+    emb = torch.randn(B, S, 3, D)
+    info = {
+        'pixels': torch.randn(B, S, 3, 3, 8, 8),
+        'emb': emb,
+        'action_history': torch.randn(B, S, 2, A),
+    }
+    cand = torch.randn(B, S, K, A)
+    out = model.rollout(dict(info), cand)['predicted_emb']
+    assert out.shape == (B, S, 3 + K, D)
+    torch.testing.assert_close(out[:, :, :3], emb)
+    out2 = model.rollout(dict(info), torch.randn(B, S, K, A))['predicted_emb']
+    assert not torch.allclose(out2[:, :, 3:], out[:, :, 3:])
+
+    # история действий влияет только при чередовании
+    info_h = dict(info, action_history=torch.randn(B, S, 2, A))
+    out_h = model.rollout(info_h, cand)['predicted_emb']
+    same = torch.allclose(out_h[:, :, 3:], out[:, :, 3:])
+    assert same == (layout == 'blocked')
+
+    # один кадр контекста, без истории — первый план эпизода
+    info1 = {'pixels': torch.randn(B, S, 1, 3, 8, 8), 'emb': emb[:, :, :1]}
+    assert model.rollout(info1, cand)['predicted_emb'].shape == (B, S, 1 + K, D)
+
+
+@pytest.mark.parametrize('layout', LAYOUTS)
+def test_rollout_parallel_is_one_predictor_call(layout):
+    calls = []
+    for regime, expected in (('parallel', 1), ('iterative', K)):
+        model = _model_k(layout, regime=regime)
+        if regime == 'iterative':
+            model.predictor = _predictor(layout, max_actions=1)
+        orig = model.predictor.forward
+        calls.clear()
+        model.predictor.forward = lambda *a, **k: (calls.append(1), orig(*a, **k))[1]
+        info = {'pixels': torch.randn(B, 1, 1, 3, 8, 8), 'emb': torch.randn(B, 1, 1, D)}
+        model.rollout(info, torch.randn(B, 1, K, A))
+        assert len(calls) == expected
+
+
+@pytest.mark.parametrize('layout', LAYOUTS)
+def test_rollout_short_context_matches_training_row(layout):
+    """Планирование с H=1 даёт те же K предсказаний, что строка n=1
+    обучения на том же окне (num_states=None против паддинга)."""
+    model = _model_k(layout)
+    emb = torch.randn(B, W, D)
+    act = torch.randn(B, W, A)
+    preds, _ = model.predict_parallel_train(emb, model.action_encoder(act), T, K)
+    info = {'pixels': torch.randn(B, 1, 1, 3, 8, 8), 'emb': emb[:, None, :1]}
+    out = model.rollout(info, act[:, None, :K])['predicted_emb'][:, 0, 1:]
+    torch.testing.assert_close(out, preds[:, 0], atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize('layout', LAYOUTS)
+def test_rollout_iterative_bit_identical_after_refactor(layout):
+    """Итеративный rollout после рефакторинга — torch.equal с ручным циклом."""
+    model = _model(layout)
+    S, H, Tn = 2, 3, 4
+    emb = torch.randn(B, S, H, D)
+    past = torch.randn(B, S, H - 1, A)
+    cand = torch.randn(B, S, Tn, A)
+    info = {'pixels': torch.randn(B, S, H, 3, 8, 8), 'emb': emb, 'action_history': past}
+    out = model.rollout(info, cand)['predicted_emb']
+
+    e = emb.reshape(B * S, H, D)
+    acts = model.action_encoder(torch.cat([past, cand], dim=2).reshape(B * S, -1, A))
+    frames = list(e.unbind(1))
+    for t in range(Tn):
+        lo = max(0, H + t - 3)
+        frames.append(
+            model.predict(torch.stack(frames[lo:], 1), acts[:, lo : H + t], last_only=True)[:, -1]
+        )
+    ref = torch.stack(frames, 1).reshape(B, S, H + Tn, D)
+    assert torch.equal(out, ref)
+
+
+def test_regime_validation():
+    with pytest.raises(ValueError, match='режим'):
+        _model_k('blocked', regime='bogus')
+    assert _model('blocked').regime == 'iterative'
+    base = LeWM(
+        encoder=nn.Identity(), predictor=_predictor('blocked'),
+        action_encoder=nn.Identity(), regime='parallel',
+    )
+    with pytest.raises(NotImplementedError):
+        base.predict_parallel(torch.randn(B, T, D), torch.randn(B, K, D))
+
+
+def test_regime_survives_hydra_instantiate():
+    """Ключ regime из конфига доходит до модели, а не проглатывается **kwargs."""
+    from hydra.utils import instantiate
+
+    cfg = {
+        '_target_': 'stable_worldmodel.wm.lewm.LeWMActTok',
+        'regime': 'parallel',
+        'encoder': {'_target_': 'torch.nn.Identity'},
+        'action_encoder': {'_target_': 'torch.nn.Identity'},
+        'predictor': {
+            '_target_': 'stable_worldmodel.wm.lewm.module.ActionTokenPredictor',
+            'num_frames': 3, 'max_actions': 5, 'layout': 'interleaved',
+            'depth': 1, 'heads': 1, 'dim_head': 8, 'mlp_dim': 8,
+            'input_dim': D, 'hidden_dim': D,
+        },
+    }
+    model = instantiate(cfg)
+    assert model.regime == 'parallel'
+    assert model.predictor.pos_embedding.shape[1] == 2 * 3 - 1 + 5

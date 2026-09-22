@@ -1,0 +1,33 @@
+# Ячейка C абляции 2×2: действие токеном (чередование) + K = 5 шагов одним
+# проходом — VLWM (arXiv 2606.21775) без curriculum. Последовательность при
+# полном контексте:
+#
+#   [z_{t-2}, e_{t-2}, z_{t-1}, e_{t-1}, z_t, e_t, e_{t+1}, e_{t+2}, e_{t+3}, e_{t+4}]
+#
+# Предсказания ẑ_{t+1..t+5} читаются с позиций e_t..e_{t+4}; при планировании
+# раскатка на 5 блоков заменяется одним вызовом. Всё остальное — из
+# lewm_tok_inter.yaml (то есть из lewm.yaml): гиперпараметры, разбиение, сид.
+#
+# num_preds здесь значит «сколько шагов предсказывать за проход»; в
+# итеративном режиме (lewm.yaml) тот же ключ значит «на сколько шагов вперёд»
+# и должен быть равен 1. Окно данных — history_size + num_preds = 8 кадров.
+#
+#   python scripts/train/lewm.py --config-name=lewm_tok_parallel trainer.max_epochs=10
+
+defaults:
+  - lewm_tok_inter
+  - _self_
+
+output_model_name: lewm_tok_parallel
+
+wm:
+  num_preds: 5
+
+model:
+  regime: parallel
+  predictor:
+    max_actions: 5   # позиций: 2·history_size − 1 + 5 = 10
+
+# Включать только если 8 кадров при батче 128 не влезают в 24 ГБ; на результат
+# не влияет, см. scripts/train/lewm.py
+encoder_grad_ckpt: false
