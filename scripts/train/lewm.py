@@ -159,13 +159,18 @@ def lejepa_forward(self, batch, stage, cfg, img_preprocessor):
         # H + K кадров, строки с контекстом 1..H. Ошибка считается по всем
         # H·K членам и дополнительно по каждой глубине j — эти ключи
         # содержат 'loss' и уходят в metrics.csv вместе с остальными
-        preds, tgts = self.model.predict_parallel_train(
+        preds, tgts, depth = self.model.predict_parallel_train(
             emb, act_emb, ctx_len, n_preds
         )
-        err = (preds - tgts).pow(2).mean(dim=(0, 1, 3))  # (K,) по глубине
+        # pred_loss — среднее по всем предсказаниям окна (у C — 15 членов с
+        # мест действий, у D — 3 члена базовой модели плюс 15 с мест). Именно
+        # среднее, а не сумма: так масштаб потери и её баланс с SIGReg те же,
+        # что у A, B и C
+        err = (preds - tgts).pow(2).mean(dim=(0, 2))  # (R,) по предсказаниям
         output['pred_loss'] = err.mean()
-        for j in range(n_preds):
-            output[f'pred_loss_k{j + 1}'] = err[j]
+        for d in depth.unique().tolist():
+            name = 'pred_loss_ctx' if d == 0 else f'pred_loss_k{d}'
+            output[name] = err[depth == d].mean()
     else:
         ctx_emb = emb[:, :ctx_len]
         ctx_act = act_emb[:, :ctx_len]

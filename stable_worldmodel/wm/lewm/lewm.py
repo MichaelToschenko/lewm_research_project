@@ -62,14 +62,73 @@ class LeWM(nn.Module):
         preds = rearrange(preds, '(b t) d -> b t d', b=emb.size(0))
         return preds
 
-    def predict_parallel(self, ctx_emb, fut_act_emb, num_states=None):
-        """K шагов одним проходом: (B, L, D), (B, ·, A_emb) -> (B, K, D).
+    @staticmethod
+    def _slot_cond(acts, L):
+        """Модуляция для forward_parallel из действий в контракте раскатки.
 
-        У AdaLN-предиктора это ячейка D абляции, пока не реализована.
+        acts: (B, L - 1 + K, A_emb) — L - 1 блоков между кадрами контекста и
+        K будущих. Позиции кадров получают блоки, выходящие из них (последний
+        кадр — первый будущий блок, как в итеративном режиме), места — K
+        будущих блоков: [a_0..a_{L-1} | a_{L-1}..a_{L+K-2}], длина L + K.
+        Действие a_{L-1} входит дважды: оно модулирует и последний кадр, и
+        первое место, оба предсказывают кадр t+1.
         """
-        raise NotImplementedError(
-            'параллельный режим есть только у LeWMActTok'
-        )
+        return torch.cat([acts[:, :L], acts[:, L - 1 :]], dim=1)
+
+    def predict_parallel(self, ctx_emb, acts, num_states=None):
+        """K будущих латентов одним проходом через места (ячейка D).
+
+        ctx_emb: (B, L, D) — контекст без паддинга; acts: (B, L - 1 + K,
+        A_emb) — блоки между кадрами контекста и K будущих (тот же контракт,
+        что у чередующейся раскладки). Возвращает (B, K, D) — выходы мест
+        после pred_proj.
+        """
+        if not hasattr(self.predictor, 'forward_parallel'):
+            raise NotImplementedError(
+                'параллельный режим требует предиктора с forward_parallel '
+                '(Predictor с num_slots > 0) или LeWMActTok'
+            )
+        B, L, _ = ctx_emb.shape
+        out = self.predictor.forward_parallel(ctx_emb, self._slot_cond(acts, L))
+        slots = out[:, L:]  # (B, K, D_out)
+        K = slots.size(1)
+        preds = self.pred_proj(rearrange(slots, 'b k d -> (b k) d'))
+        return rearrange(preds, '(b k) d -> b k d', b=B, k=K)
+
+    def predict_parallel_train(self, emb, act_emb, history_size, num_preds):
+        """Обучающие предсказания параллельного режима (ячейка D).
+
+        emb, act_emb: (B, T, ·), T >= H + K, действие t ведёт из кадра t в
+        t + 1. На окно — H наборов с контекстом n = 1..H (первый план эпизода
+        идёт с одним кадром, см. LeWMActTok): кадры z_0..z_{n-1}, модуляция
+        [e_0..e_{n-1} | e_{n-1}..e_{n+K-2}], цели мест z_n..z_{n+K-1}. Из
+        набора с полным контекстом дополнительно берутся одношаговые
+        предсказания с позиций кадров — ровно члены потери базовой модели
+        (в остальных наборах они дублируются). Все H·K + H предсказаний
+        проходят pred_proj одним вызовом (одна партия BatchNorm).
+
+        Возвращает preds, targets формы (B, R, D) и depth формы (R,): 0 —
+        члены базовой модели, j = 1..K — глубина места.
+        """
+        B, T, D = emb.shape
+        H, K = history_size, num_preds
+        assert T >= H + K, f'окно {T} короче H + K = {H + K}'
+        by_n = {}
+        for n in range(1, H + 1):
+            acts = act_emb[:, : n - 1 + K]
+            by_n[n] = self.predictor.forward_parallel(
+                emb[:, :n], self._slot_cond(acts, n)
+            )  # (B, n + K, D_out)
+        # порядок: сначала H членов базовой модели, затем места наборов n = 1..H
+        outs = [by_n[H][:, :H]] + [by_n[n][:, n:] for n in range(1, H + 1)]
+        tgts = [emb[:, 1 : H + 1]] + [emb[:, n : n + K] for n in range(1, H + 1)]
+        depth = [0] * H + list(range(1, K + 1)) * H
+        outs = torch.cat(outs, dim=1)  # (B, R, D_out)
+        R = outs.size(1)
+        preds = self.pred_proj(rearrange(outs, 'b r d -> (b r) d'))
+        preds = rearrange(preds, '(b r) d -> b r d', b=B, r=R)
+        depth = torch.tensor(depth, device=emb.device)
+        return preds, torch.cat(tgts, dim=1), depth
 
     ####################
     ## Inference only ##
@@ -144,13 +203,13 @@ class LeWM(nn.Module):
 
         if getattr(self, 'regime', 'iterative') == 'parallel':
             # один проход: последние HS кадров контекста и все T кандидатов.
-            # Какие действия нужны, решает раскладка предиктора: при
-            # чередовании — прошлые между кадрами контекста плюс будущие,
-            # при блочной — только будущие
+            # Какие действия нужны, решает предиктор: блочная раскладка
+            # токенов — только будущие; чередование и AdaLN с местами (у него
+            # атрибута layout нет) — блоки между кадрами контекста плюс будущие
             L = min(H, HS)
             ctx = emb_init[:, H - L :]  # (BS, L, D)
-            interleaved = getattr(self.predictor, 'layout', '') == 'interleaved'
-            acts = all_act_emb[:, H - L :] if interleaved else all_act_emb[:, H - 1 :]
+            blocked = getattr(self.predictor, 'layout', None) == 'blocked'
+            acts = all_act_emb[:, H - 1 :] if blocked else all_act_emb[:, H - L :]
             preds = self.predict_parallel(ctx, acts)  # (BS, T, D)
             emb = torch.cat([emb_init, preds], dim=1)  # (BS, H + T, D)
         else:
@@ -256,7 +315,8 @@ class LeWMActTok(LeWM):
         e_{n-1}..e_{n+K-2}, цели z_n..z_{n+K-1}. При чередовании строка
         получает все действия окна e_0..e_{H+K-2}, предиктор выбирает нужные
         по num_states; при блочной раскладке — только свои K будущих.
-        Возвращает preds и targets формы (B, H, K, D).
+        Возвращает preds, targets формы (B, H·K, D) и depth формы (H·K,) —
+        глубина j = 1..K каждого предсказания (строки идут подряд по n).
         """
         B, T, D = emb.shape
         H, K = history_size, num_preds
@@ -277,7 +337,8 @@ class LeWMActTok(LeWM):
         num_states = n.repeat(B)  # 1..H, 1..H, ... — порядок как в predict
 
         preds = self.predict_parallel(states, actions, num_states=num_states)
-        return preds.view(B, H, K, D), targets
+        depth = (j + 1).repeat(H)  # 1..K для каждого из H наборов
+        return preds.view(B, H * K, D), targets.reshape(B, H * K, D), depth
 
 
 __all__ = ['LeWM', 'LeWMActTok']

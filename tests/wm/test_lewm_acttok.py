@@ -297,6 +297,17 @@ def _actions_k(layout, n_states):
     return torch.randn(B, n_act, D)
 
 
+def _ppt(model, emb, act_emb):
+    """predict_parallel_train в старой форме (B, H, K, D) для тестов C.
+
+    Заодно проверяет плоский контракт: depth = 1..K на каждый из H наборов.
+    """
+    preds, tgts, depth = model.predict_parallel_train(emb, act_emb, T, K)
+    assert preds.shape == (B, T * K, D) and tgts.shape == (B, T * K, D)
+    assert depth.tolist() == list(range(1, K + 1)) * T
+    return preds.view(B, T, K, D), tgts.view(B, T, K, D)
+
+
 def _model_k(layout, regime='parallel'):
     torch.manual_seed(0)
     return LeWMActTok(
@@ -406,7 +417,7 @@ def test_predict_parallel_train_rows_and_targets(layout):
     model = _model_k(layout)
     emb = torch.randn(B, W, D)
     act_emb = model.action_encoder(torch.randn(B, W, A))
-    preds, tgts = model.predict_parallel_train(emb, act_emb, T, K)
+    preds, tgts = _ppt(model, emb, act_emb)
     assert preds.shape == (B, T, K, D) and tgts.shape == (B, T, K, D)
     for n in range(1, T + 1):
         for jj in range(K):
@@ -423,7 +434,7 @@ def test_predict_parallel_train_j1_matches_iterative_predict(layout):
     model = _model_k(layout)
     emb = torch.randn(B, W, D)
     act_emb = model.action_encoder(torch.randn(B, W, A))
-    preds, _ = model.predict_parallel_train(emb, act_emb, T, K)
+    preds, _ = _ppt(model, emb, act_emb)
     iterative = model.predict(emb[:, :T], act_emb[:, :T])  # (B, T, D)
     torch.testing.assert_close(preds[:, :, 0], iterative, atol=1e-5, rtol=1e-5)
 
@@ -435,16 +446,16 @@ def test_predict_parallel_train_action_window(layout):
     model = _model_k(layout)
     emb = torch.randn(B, W, D)
     act = torch.randn(B, W, A)
-    base, _ = model.predict_parallel_train(emb, model.action_encoder(act), T, K)
+    base, _ = _ppt(model, emb, model.action_encoder(act))
 
     act2 = act.clone()
     act2[:, W - 1] = torch.randn(B, A)
-    out, _ = model.predict_parallel_train(emb, model.action_encoder(act2), T, K)
+    out, _ = _ppt(model, emb, model.action_encoder(act2))
     torch.testing.assert_close(out, base)
 
     act3 = act.clone()
     act3[:, W - 2] = torch.randn(B, A)  # e_6: только строка n=3, глубина 5
-    out, _ = model.predict_parallel_train(emb, model.action_encoder(act3), T, K)
+    out, _ = _ppt(model, emb, model.action_encoder(act3))
     torch.testing.assert_close(out[:, : T - 1], base[:, : T - 1])
     torch.testing.assert_close(out[:, T - 1, : K - 1], base[:, T - 1, : K - 1])
     assert not torch.allclose(out[:, T - 1, K - 1], base[:, T - 1, K - 1])
@@ -500,7 +511,7 @@ def test_rollout_short_context_matches_training_row(layout):
     model = _model_k(layout)
     emb = torch.randn(B, W, D)
     act = torch.randn(B, W, A)
-    preds, _ = model.predict_parallel_train(emb, model.action_encoder(act), T, K)
+    preds, _ = _ppt(model, emb, model.action_encoder(act))
     info = {'pixels': torch.randn(B, 1, 1, 3, 8, 8), 'emb': emb[:, None, :1]}
     out = model.rollout(info, act[:, None, :K])['predicted_emb'][:, 0, 1:]
     torch.testing.assert_close(out, preds[:, 0], atol=1e-5, rtol=1e-5)
@@ -533,12 +544,13 @@ def test_regime_validation():
     with pytest.raises(ValueError, match='режим'):
         _model_k('blocked', regime='bogus')
     assert _model('blocked').regime == 'iterative'
+    # предиктор без forward_parallel (токенный) в базовом классе не годится
     base = LeWM(
         encoder=nn.Identity(), predictor=_predictor('blocked'),
         action_encoder=nn.Identity(), regime='parallel',
     )
-    with pytest.raises(NotImplementedError):
-        base.predict_parallel(torch.randn(B, T, D), torch.randn(B, K, D))
+    with pytest.raises(NotImplementedError, match='forward_parallel'):
+        base.predict_parallel(torch.randn(B, T, D), torch.randn(B, T - 1 + K, D))
 
 
 def test_regime_survives_hydra_instantiate():

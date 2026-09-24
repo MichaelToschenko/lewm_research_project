@@ -240,7 +240,19 @@ class MLP(nn.Module):
 
 
 class Predictor(nn.Module):
-    """Autoregressive predictor for next-step embedding prediction."""
+    """Autoregressive predictor for next-step embedding prediction.
+
+    Действие входит в каждый блок через AdaLN-модуляцию своей позиции:
+    позиция кадра t, промодулированная действием t, предсказывает кадр t+1.
+
+    ``num_slots > 0`` добавляет параллельный режим (ячейка D абляции 2×2):
+    за кадрами контекста в последовательность ставятся K пустых мест — один
+    общий обучаемый вектор ``slot``, различаемый только позиционным
+    эмбеддингом, — и место j, промодулированное действием своего шага,
+    предсказывает кадр t+j. Токенов действий в последовательности нет, как и
+    в базовом режиме. При ``num_slots = 0`` (по умолчанию) ничего не
+    меняется: ключи и формы весов те же, чекпойнты базового LeWM грузятся.
+    """
 
     def __init__(
         self,
@@ -255,9 +267,11 @@ class Predictor(nn.Module):
         dim_head=64,
         dropout=0.0,
         emb_dropout=0.0,
+        num_slots=0,
     ):
         super().__init__()
         self.num_frames = num_frames
+        self.num_slots = num_slots  # K — число мест под будущие кадры
         self.input_dim = input_dim
         self.hidden_dim = hidden_dim
         self.output_dim = output_dim or input_dim
@@ -267,8 +281,13 @@ class Predictor(nn.Module):
         self.mlp_dim = mlp_dim
         self.emb_dropout = emb_dropout
         self.pos_embedding = nn.Parameter(
-            torch.randn(1, num_frames, input_dim)
+            torch.randn(1, num_frames + num_slots, input_dim)
         )
+        if num_slots > 0:
+            # общий вектор-плейсхолдер; масштаб как у типовых эмбеддингов
+            # ActionTokenPredictor. Создаётся только при num_slots > 0, чтобы
+            # state_dict базовой модели не менялся
+            self.slot = nn.Parameter(torch.randn(1, 1, input_dim) * 0.02)
         self.dropout = nn.Dropout(emb_dropout)
         self.transformer = Transformer(
             input_dim,
@@ -292,6 +311,36 @@ class Predictor(nn.Module):
         x = self.dropout(x)
         x = self.transformer(x, c)
         return x
+
+    def forward_parallel(self, x, c):
+        """K будущих кадров одним проходом через пустые места.
+
+        x: (B, L, d) — кадры контекста, без паддинга, L <= num_frames
+        c: (B, L + K, d) — модуляция по позициям: первые L — действия,
+            выходящие из кадров контекста (как в forward), дальше K —
+            действия шагов, которые предсказывают места; K = c.size(1) - L
+        Последовательность [x_0 + p_0, ..., x_{L-1} + p_{L-1}, slot + p_L,
+        ..., slot + p_{L+K-1}]. Место j стоит на позиции L + j - 1 — той же,
+        на которой стоял бы настоящий кадр t+j; при коротком контексте
+        позиции сдвигаются вместе с ним, как и в раскатке базовой модели.
+        Возвращает (B, L + K, d_out): первые L выходов — одношаговые
+        предсказания с позиций кадров (члены потери базовой модели),
+        остальные K — предсказания кадров t+1..t+K с мест.
+        """
+        B, L, d = x.shape
+        K = c.size(1) - L
+        assert self.num_slots > 0, 'предиктор создан без мест: num_slots = 0'
+        assert L <= self.num_frames, (
+            f'кадров {L} > {self.num_frames}: позиционных эмбеддингов не хватит'
+        )
+        assert 1 <= K <= self.num_slots, (
+            f'мест {K} вне 1..{self.num_slots}: модуляций {c.size(1)} при '
+            f'{L} кадрах'
+        )
+        slots = self.slot.expand(B, K, d) + self.pos_embedding[:, L : L + K]
+        tokens = torch.cat([x + self.pos_embedding[:, :L], slots], dim=1)
+        tokens = self.dropout(tokens)
+        return self.transformer(tokens, c)  # causal, см. Attention
 
 
 class ActionTokenPredictor(nn.Module):
