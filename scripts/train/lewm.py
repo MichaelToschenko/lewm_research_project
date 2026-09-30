@@ -149,6 +149,16 @@ def lejepa_forward(self, batch, stage, cfg, img_preprocessor):
     # Replace NaN values with 0 (occurs at sequence boundaries)
     batch['action'] = torch.nan_to_num(batch['action'], 0.0)
 
+    if getattr(self.model, 'regime', 'iterative') == 'iterative':
+        # Итеративному режиму нужно ровно history_size + num_preds кадров.
+        # Если окно длиннее (lewm_8f.yaml: датасет режется на 8 кадров, как
+        # у C и D, чтобы набор стартов окон совпадал), лишние кадры
+        # отбрасываются до энкодера: и потеря, и SIGReg, и память — как у
+        # базовой модели, отличается только то, откуда берутся окна
+        need = ctx_len + n_preds
+        batch['pixels'] = batch['pixels'][:, :need]
+        batch['action'] = batch['action'][:, :need]
+
     output = self.model.encode(batch) # Энкодер выдаёт эмбеддинги для кадров и действий
 
     emb = output['emb']  # (B, T, D)
