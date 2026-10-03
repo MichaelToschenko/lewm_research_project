@@ -48,6 +48,9 @@ eval:
 
 compile: false
 bf16: false
+# диагностика сходимости CEM (stable_worldmodel/planning/cem_log.py): parquet
+# с агрегатами по кандидатам на каждой итерации рядом с чекпойнтом
+cem_log: false
 
 output:
   filename: pusht_results.txt

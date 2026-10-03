@@ -132,8 +132,18 @@ def run(cfg: DictConfig):
             solver=solver, config=config, process=process, transform=transform
         )
 
+        # Диагностика сходимости CEM: агрегаты по кандидатам на каждой
+        # итерации, без лишних проходов и без влияния на планирование.
+        # Включается флагом cem_log в конфиге, по умолчанию выключена
+        cem_log = None
+        if cfg.get('cem_log', False):
+            from stable_worldmodel.planning.cem_log import CEMConvergenceLog
+
+            cem_log = CEMConvergenceLog().attach(solver, policy)
+
     else:
         policy = swm.policy.RandomPolicy()
+        cem_log = None
 
     results_path = (
         Path(
@@ -234,6 +244,8 @@ def run(cfg: DictConfig):
                 video=results_path,
             )
         print('Warmup done.')
+        if cem_log is not None:
+            cem_log.rows.clear()  # прогревочный прогон в лог не идёт
 
     start_time = time.time()
     with autocast_ctx:
@@ -252,6 +264,28 @@ def run(cfg: DictConfig):
 
     print(metrics)
     print(f'[eval] videos saved to {results_path.resolve()}')
+
+    if cem_log is not None:
+        stem = Path(cfg.policy).stem
+        log_path = results_path / f'cem_log_{stem}_n{cfg.eval.num_eval}.parquet'
+        df = cem_log.save(
+            log_path,
+            episode_ids=eval_episodes,
+            start_steps=eval_start_idx,
+            successes=metrics['episode_successes'],
+            model=str(cfg.policy),
+            goal_offset=int(cfg.eval.goal_offset_steps),
+        )
+        summary = cem_log.summary(df)
+        expected = cem_log.expected_action_spread(
+            cfg.plan_config.horizon,
+            cfg.plan_config.action_block * len(process['action'].mean_),
+            cfg.solver.get('var_scale', 1.0),
+        )
+        print(f'[cem_log] saved {len(df)} rows to {log_path}')
+        print(f'[cem_log] expected action_spread at iteration 0: {expected:.3f}')
+        for k, v in summary.items():
+            print(f'[cem_log] {k}: {v:.4f}' if isinstance(v, float) else f'[cem_log] {k}: {v}')
 
     results_path = results_path / cfg.output.filename
     results_path.parent.mkdir(parents=True, exist_ok=True)
