@@ -1,0 +1,80 @@
+# VLWM, arXiv:2606.21775v1, Appendix C. Inherit SWM's data/model hierarchy.
+defaults:
+  - lewm
+  - _self_
+
+output_model_name: vlwm_pusht
+subdir: vlwm
+cache_dir: null
+resume: null
+resume_allow_curriculum_change: false
+action_dim: ???
+encoder_grad_ckpt: true
+num_workers: 2
+
+trainer:
+  max_epochs: 10
+  max_steps: -1
+  max_time: null
+  devices: 1
+  precision: bf16-mixed
+  accumulate_grad_batches: 1
+  log_every_n_steps: 10
+  val_check_interval: 1.0
+  limit_val_batches: 1.0
+  num_sanity_val_steps: 1
+  enable_progress_bar: true
+
+loader:
+  prefetch_factor: 1
+
+wm:
+  max_horizon: 5
+  # Retained for the inherited data config's num_steps expression.
+  num_preds: ${wm.max_horizon}
+
+curriculum:
+  enabled: true
+  epochs: 10
+  duration_steps: null
+  fixed_horizon: null
+
+schedule:
+  duration_steps: null
+  epochs: 100
+  warmup_fraction: 0.01
+
+# Local scalar/config tracking. CSV logging remains enabled as well.
+trackio:
+  enabled: true
+  config:
+    project: swm
+    name: ${output_model_name}
+    resume: allow
+
+validation:
+  num_workers: 0
+
+checkpoint:
+  every_n_train_steps: 500
+  keep_last: 2
+
+model:
+  _target_: stable_worldmodel.wm.vlwm.VLWM
+  chunk_size: 5
+  predictor:
+    _target_: stable_worldmodel.wm.vlwm.module.Predictor
+    layout: interleaved
+    max_actions: ${wm.max_horizon}
+  # Appendix C specifies a linear action head.
+  action_encoder:
+    _target_: stable_worldmodel.wm.vlwm.module.LinearActionEncoder
+    input_dim: ${action_dim}
+    emb_dim: ${embed_dim}
+
+loss:
+  detach_target: true
+
+hydra:
+  run:
+    dir: outputs/vlwm/${now:%Y-%m-%d_%H-%M-%S}

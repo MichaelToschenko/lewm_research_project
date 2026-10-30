@@ -38,6 +38,7 @@ train = [
     "hydra-core",
     "hydra-submitit-launcher",
     "wandb",
+    "trackio>=0.43.0",
 ]
 
 # Lance dataset storage — the default dataset format. Split out of the base
