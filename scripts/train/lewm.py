@@ -200,6 +200,30 @@ def lejepa_forward(self, batch, stage, cfg, img_preprocessor):
     return output
 
 
+def make_trackio_logger(options):
+    """TrackioLogger из stable-pretraining с рабочим режимом своего сервера.
+
+    В spt 0.1.8 режим server_url собран вокруг gradio_client, которого trackio
+    0.45 уже не ставит, и не передаёт серверу write-токен: запись падает.
+    Поэтому адрес сервера (из конфига или TRACKIO_SERVER_URL) отдаём самому
+    trackio.init — он берёт токен из TRACKIO_WRITE_TOKEN, а при недоступном
+    сервере копит метрики локально и дошлёт их позже, обучение не падает.
+    """
+    from stable_pretraining.loggers.trackio import TrackioLogger
+
+    options = dict(options)
+    server_url = options.pop('server_url', None) or os.environ.get(
+        'TRACKIO_SERVER_URL'
+    )
+    logger = TrackioLogger(**options)
+    if server_url:
+        logger._server_url = None
+        logger._trackio_kwargs['server_url'] = server_url
+        # private и embed относятся к Space на Hugging Face
+        logger._trackio_kwargs.pop('private', None)
+    return logger
+
+
 @hydra.main(version_base=None, config_path='./config', config_name='lewm')
 def run(cfg):
     #########################
@@ -323,10 +347,15 @@ def run(cfg):
         swm.data.utils.get_cache_dir(sub_folder='checkpoints'), run_id
     )
 
-    logger = None
+    # CSV-логгер stable-pretraining добавляет сам, здесь только внешние трекеры.
+    loggers = []
     if cfg.wandb.enabled:
-        logger = WandbLogger(**cfg.wandb.config)
-        logger.log_hyperparams(OmegaConf.to_container(cfg))
+        loggers.append(WandbLogger(**cfg.wandb.config))
+    if cfg.get('trackio', {}).get('enabled', False):
+        loggers.append(make_trackio_logger(cfg.trackio.config))
+    for lgr in loggers:
+        lgr.log_hyperparams(OmegaConf.to_container(cfg, resolve=True))
+    logger = loggers or None
 
     run_dir.mkdir(parents=True, exist_ok=True)
     with open(run_dir / 'config.yaml', 'w') as f:

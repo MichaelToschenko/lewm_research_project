@@ -16,3 +16,20 @@ wandb:
     id: ${subdir}
     resume: allow
     log_model: False
+# Трекер исследования: trackio вместо wandb (см. CLAUDE.md, раздел про трекер).
+# Без server_url метрики пишутся в локальную SQLite (каталог задаёт TRACKIO_DIR).
+# С server_url (или переменной TRACKIO_SERVER_URL) — на наш сервер trackio,
+# токен записи берётся из TRACKIO_WRITE_TOKEN. Private Space на Hugging Face
+# для организации платный, поэтому space_id не используем.
+# Файл CSV (metrics.csv) stable-pretraining пишет в любом случае.
+trackio:
+  enabled: true
+  config:
+    project: lewm
+    # Имя должно быть уникальным на запуск: при совпадении и resume=allow
+    # новый прогон допишется в кривую старого.
+    name: ${output_model_name}_${now:%Y-%m-%d_%H-%M-%S}
+    group: ${output_model_name}
+    server_url: null  # например http://127.0.0.1:7860 через SSH-туннель
+    embed: false
+    resume: allow

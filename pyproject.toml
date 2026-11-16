@@ -38,6 +38,7 @@ train = [
     "hydra-core",
     "hydra-submitit-launcher",
     "wandb",
+    "trackio==0.45.1",  # трекер исследования в dev; в PR для swm не переносить
 ]
 
 # Lance dataset storage — the default dataset format. Split out of the base
