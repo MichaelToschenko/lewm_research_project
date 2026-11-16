@@ -36,7 +36,7 @@ class VLWM(nn.Module):
         self.chunk_size = chunk_size
 
     def encode(self, info):
-        """Encode pixels (B,T,C,H,W), and optional blocked actions (B,T,A)."""
+        """Encode pixels (B,T,C,H,W), and optional action blocks (B,T,A)."""
         pixels = info['pixels']
         batch, time = pixels.shape[:2]
         parameter = next(self.encoder.parameters(), None)
@@ -52,11 +52,7 @@ class VLWM(nn.Module):
         return info
 
     def predict(self, emb, act_emb, num_states=None, all_actions=False):
-        """Return (B,D), or all k causal future readouts as (B,k,D).
-
-        For ``blocked`` layout act_emb holds only future actions. For
-        ``interleaved`` it also includes the L-1 executed history blocks.
-        """
+        """Read an endpoint or all prefixes, including executed history actions."""
         preds = self.predictor(
             emb, act_emb, num_states=num_states, all_actions=all_actions
         )
@@ -64,65 +60,46 @@ class VLWM(nn.Module):
         return self.pred_proj(preds.reshape(-1, shape[-1])).reshape(shape)
 
     def training_predictions(
-        self, emb, act_emb, horizon, detach_target=True, all_actions=False
+        self, emb, act_emb, horizons, history_lengths=None
     ):
-        """Endpoint loss pairs for contexts of length 1..L, as in SWM LeWM.
+        """One endpoint per example, with attached targets and variable history.
 
-        One k is shared across the minibatch. Context n uses actions leaving
-        frames n-1..n+k-2 and target frame n+k-1; later frames/actions are
-        excluded. By default only the endpoint is returned, (B,L,D).
-        With all_actions=True all causal prefixes are returned as (B,L*k,D),
-        so the caller can match LeWM cell C's loss on every future state.
-        All readouts share one pred_proj call and BatchNorm batch.
+        History uses the first n frames, as in SWM's prefix training. Row i
+        reads the output after k_i future actions and targets frame n_i+k_i-1.
+        Selection precedes pred_proj so unused readouts do not enter BatchNorm.
         """
-        batch, time, dim = emb.shape
+        batch, time, _ = emb.shape
         history = self.predictor.num_frames
-        if not 1 <= horizon <= self.predictor.max_actions:
-            raise ValueError('horizon must be in 1..predictor.max_actions')
-        if time < history + horizon:
-            raise ValueError('clip must contain history_size + horizon frames')
-        if act_emb.size(1) < history - 1 + horizon:
+        horizons = torch.as_tensor(
+            horizons, device=emb.device, dtype=torch.long
+        ).expand(batch)
+        if history_lengths is None:
+            history_lengths = torch.full_like(horizons, history)
+        else:
+            history_lengths = torch.as_tensor(
+                history_lengths, device=emb.device, dtype=torch.long
+            ).expand(batch)
+        if not (
+            (horizons >= 1) & (horizons <= self.predictor.max_actions)
+        ).all():
+            raise ValueError('horizons must be in 1..max_actions')
+        if not ((history_lengths >= 1) & (history_lengths <= history)).all():
+            raise ValueError('history lengths must be in 1..num_frames')
+        horizon = int(horizons.max())
+        if time < history + horizon or act_emb.size(1) < history - 1 + horizon:
             raise ValueError(
-                'not enough action blocks for the requested target'
+                'clip must contain history_size + horizon frames and their actions'
             )
-        lengths = torch.arange(1, history + 1, device=emb.device)
-        states = (
-            emb[:, None, :history]
-            .expand(batch, history, history, dim)
-            .reshape(batch * history, history, dim)
+        outputs = self.predictor(
+            emb[:, :history],
+            act_emb[:, : history - 1 + horizon],
+            num_states=history_lengths,
+            all_actions=True,
         )
-        if self.predictor.layout == 'blocked':
-            indices = (
-                lengths[:, None]
-                - 1
-                + torch.arange(horizon, device=emb.device)[None]
-            )
-            acts = act_emb[:, indices].reshape(batch * history, horizon, -1)
-        else:
-            acts = (
-                act_emb[:, None, : history - 1 + horizon]
-                .expand(
-                    batch, history, history - 1 + horizon, act_emb.size(-1)
-                )
-                .reshape(batch * history, history - 1 + horizon, -1)
-            )
-        preds = self.predict(
-            states,
-            acts,
-            num_states=lengths.repeat(batch),
-            all_actions=all_actions,
-        )
-        if all_actions:
-            indices = (
-                lengths[:, None]
-                + torch.arange(horizon, device=emb.device)[None]
-            )
-            targets = emb[:, indices].reshape(batch, history * horizon, dim)
-        else:
-            targets = emb[:, lengths + horizon - 1]
-        if detach_target:
-            targets = targets.detach()
-        return preds.reshape(batch, -1, dim), targets
+        rows = torch.arange(batch, device=emb.device)
+        preds = self.pred_proj(outputs[rows, horizons - 1])
+        targets = emb[rows, history_lengths + horizons - 1]
+        return preds, targets
 
     def rollout(self, info, action_sequence, history_size=None):
         """Populate dense ``predicted_emb`` (B,S,H+T,D) for SWM planning.
@@ -167,11 +144,7 @@ class VLWM(nn.Module):
             current = history - 1 + start
             length = min(len(frames), context_limit)
             context = torch.stack(frames[-length:], dim=1)
-            first = (
-                current
-                if self.predictor.layout == 'blocked'
-                else current - length + 1
-            )
+            first = current - length + 1
             acts = actions[:, first : current + size]
             preds = self.predict(context, acts, all_actions=True)
             frames.extend(preds.unbind(dim=1))

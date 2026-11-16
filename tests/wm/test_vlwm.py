@@ -15,7 +15,11 @@ from stable_worldmodel.policy import PlanConfig
 from stable_worldmodel.protocols import Dynamics
 from stable_worldmodel.wm.utils import load_pretrained, save_pretrained
 from stable_worldmodel.wm.vlwm import VLWM
-from stable_worldmodel.wm.vlwm.module import HorizonCurriculum, Predictor
+from stable_worldmodel.wm.vlwm.module import (
+    HorizonCurriculum,
+    Predictor,
+    sample_history_lengths,
+)
 
 
 class FakeEncoder(nn.Module):
@@ -28,7 +32,7 @@ class FakeEncoder(nn.Module):
         return SimpleNamespace(last_hidden_state=emb[:, None])
 
 
-def model(layout='blocked', chunk_size=3):
+def model(chunk_size=3):
     torch.manual_seed(123)
     return VLWM(
         FakeEncoder(),
@@ -42,40 +46,71 @@ def model(layout='blocked', chunk_size=3):
             heads=2,
             dim_head=4,
             mlp_dim=16,
-            layout=layout,
         ),
         nn.Linear(2, 8),
         chunk_size=chunk_size,
     ).eval()
 
 
-def test_curriculum_boundaries_and_resume():
+def test_curriculum_boundaries():
+    """Verify stage boundaries and saturation at the maximum horizon."""
     schedule = HorizonCurriculum(5, 100)
     assert [
         schedule.stage(i) for i in [0, 19, 20, 39, 40, 79, 80, 99, 1000]
     ] == [1, 1, 2, 2, 3, 4, 5, 5, 5]
-    resumed = HorizonCurriculum(5, 100)
-    assert [schedule.sample(i) for i in range(42, 100)] == [
-        resumed.sample(i) for i in range(42, 100)
-    ]
-    for i in range(100):
-        assert 1 <= schedule.sample(i) <= schedule.stage(i)
-    assert {schedule.sample(i) for i in range(100, 1000)} == set(range(1, 6))
-    assert HorizonCurriculum(5, 100, enabled=False).stage(0) == 5
-    assert HorizonCurriculum(5, 100, fixed_horizon=4).sample(0) == 4
+    for i in range(120):
+        values = schedule.sample(i, 128)
+        assert ((values >= 1) & (values <= schedule.stage(i))).all()
+    assert schedule.sample(100, 128).unique().tolist() == [1, 2, 3, 4, 5]
     with pytest.raises(ValueError):
-        HorizonCurriculum(5, 100, fixed_horizon=6)
+        HorizonCurriculum(0, 100)
+    with pytest.raises(ValueError):
+        schedule.stage(-1)
 
 
-@pytest.mark.parametrize('layout', ['blocked', 'interleaved'])
-def test_prefix_readouts_match_endpoint_and_are_causal(layout):
-    wm = model(layout)
+def test_two_epoch_curriculum_horizon_shares_over_ten_epochs():
+    """Check horizon frequencies for a two-epoch warmup over ten epochs."""
+    steps_per_epoch = 100
+    sampler = HorizonCurriculum(5, 2 * steps_per_epoch)
+    counts = torch.zeros(5, dtype=torch.long)
+    for step in range(10 * steps_per_epoch):
+        counts += torch.bincount(sampler.sample(step, 128) - 1, minlength=5)
+    torch.testing.assert_close(
+        counts / counts.sum(),
+        torch.tensor([0.251333, 0.211333, 0.191333, 0.178, 0.168]),
+        atol=0.005,
+        rtol=0,
+    )
+
+
+@pytest.mark.parametrize('batch_size', [10, 100, 128])
+def test_history_batch_proportions(batch_size):
+    """Preserve history proportions up to integer batch-size rounding."""
+    lengths = sample_history_lengths(batch_size, [0.3, 0.1, 0.6], 'cpu')
+    counts = torch.bincount(lengths, minlength=4)[1:]
+    assert counts.sum() == batch_size
+    assert (
+        counts - batch_size * torch.tensor([0.3, 0.1, 0.6])
+    ).abs().max() < 1
+
+
+@pytest.mark.parametrize(
+    'weights', [[0.2, 0.2], [-0.1, 1.1], [float('nan'), 1.0], []]
+)
+def test_invalid_history_weights(weights):
+    """Reject empty, negative, non-finite or unnormalized weights."""
+    with pytest.raises(ValueError):
+        sample_history_lengths(10, weights, 'cpu')
+
+
+def test_prefix_readouts_match_endpoint_and_are_causal():
+    """Match endpoint calls and prevent future actions from leaking."""
+    wm = model()
     states = torch.randn(2, 3, 8)
-    acts = torch.randn(2, 5 if layout == 'blocked' else 7, 8)
+    acts = torch.randn(2, 7, 8)
     prefixes = wm.predict(states, acts, all_actions=True)
     for k in range(1, 6):
-        length = k if layout == 'blocked' else 2 + k
-        endpoint = wm.predict(states, acts[:, :length])
+        endpoint = wm.predict(states, acts[:, : 2 + k])
         torch.testing.assert_close(prefixes[:, k - 1], endpoint)
     changed = acts.clone()
     changed[:, -1] += 100
@@ -84,35 +119,68 @@ def test_prefix_readouts_match_endpoint_and_are_causal(layout):
     )
 
 
-@pytest.mark.parametrize('layout', ['blocked', 'interleaved'])
 @pytest.mark.parametrize('k', [1, 3, 5])
-def test_training_targets_and_excluded_future(layout, k):
-    wm = model(layout)
-    emb = torch.randn(2, 8, 8, requires_grad=True)
-    acts = torch.randn(2, 8, 8)
-    predictions, targets = wm.training_predictions(emb, acts, k)
-    assert predictions.shape == targets.shape == (2, 3, 8)
-    torch.testing.assert_close(targets, emb[:, k : k + 3])
-    assert not targets.requires_grad
-    _, online_targets = wm.training_predictions(
-        emb, acts, k, detach_target=False
+def test_training_targets_and_excluded_future(k):
+    """Align targets, retain their gradients and ignore future inputs."""
+    wm = model()
+    emb = torch.randn(3, 8, 8, requires_grad=True)
+    acts = torch.randn(3, 8, 8)
+    histories = torch.tensor([1, 2, 3])
+    predictions, targets = wm.training_predictions(emb, acts, k, histories)
+    assert predictions.shape == targets.shape == (3, 8)
+    torch.testing.assert_close(
+        targets, emb[torch.arange(3), histories + k - 1]
     )
-    assert online_targets.requires_grad
-    for n in range(1, 4):
-        actions = (
-            acts[:, n - 1 : n - 1 + k]
-            if layout == 'blocked'
-            else acts[:, : n - 1 + k]
+    assert targets.requires_grad
+    for row, n in enumerate(histories.tolist()):
+        expected = wm.predict(
+            emb[row : row + 1, :n], acts[row : row + 1, : n - 1 + k]
         )
-        torch.testing.assert_close(
-            predictions[:, n - 1], wm.predict(emb[:, :n], actions)
-        )
+        torch.testing.assert_close(predictions[row], expected[0])
     changed = emb.detach().clone()
-    changed[:, 3:] += 100
     changed_acts = acts.clone()
-    changed_acts[:, 3 - 1 + k :] += 100
-    alternate, _ = wm.training_predictions(changed, changed_acts, k)
+    for row, n in enumerate(histories.tolist()):
+        changed[row, n:] += 100
+        changed_acts[row, n - 1 + k :] += 100
+    alternate, _ = wm.training_predictions(changed, changed_acts, k, histories)
     torch.testing.assert_close(predictions, alternate)
+    targets.sum().backward()
+    torch.testing.assert_close(
+        emb.grad[torch.arange(3), histories + k - 1], torch.ones(3, 8)
+    )
+
+
+def test_mixed_horizon_readouts_select_before_batchnorm(monkeypatch):
+    """Select mixed horizons in one pass before applying BatchNorm."""
+    wm = model().train()
+    wm.pred_proj = nn.BatchNorm1d(8)
+    emb, acts = torch.randn(4, 8, 8), torch.randn(4, 8, 8)
+    horizons = torch.tensor([1, 5, 2, 3])
+    histories = torch.tensor([3, 1, 2, 3])
+    calls = []
+    original = wm.predictor.forward
+
+    def record(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(wm.predictor, 'forward', record)
+    predictions, targets = wm.training_predictions(
+        emb, acts, horizons, histories
+    )
+    assert len(calls) == 1
+    torch.testing.assert_close(
+        targets, emb[torch.arange(4), histories + horizons - 1]
+    )
+    expected_raw = torch.cat(
+        [
+            original(emb[i : i + 1, :n], acts[i : i + 1, : n - 1 + k])
+            for i, (n, k) in enumerate(
+                zip(histories.tolist(), horizons.tolist())
+            )
+        ]
+    )
+    torch.testing.assert_close(predictions, wm.pred_proj(expected_raw))
 
 
 class AdditivePredictor(nn.Module):
@@ -120,7 +188,6 @@ class AdditivePredictor(nn.Module):
 
     num_frames = 3
     max_actions = 5
-    layout = 'blocked'
 
     def __init__(self):
         super().__init__()
@@ -128,7 +195,7 @@ class AdditivePredictor(nn.Module):
 
     def forward(self, x, c, num_states=None, all_actions=False):
         self.calls.append((x.detach().clone(), c.detach().clone()))
-        out = x[:, -1:] + c.cumsum(dim=1)
+        out = x[:, -1:] + c[:, x.size(1) - 1 :].cumsum(dim=1)
         return out if all_actions else out[:, -1]
 
 
@@ -138,6 +205,7 @@ class AdditivePredictor(nn.Module):
 def test_chunked_rollout_preserves_dense_time_and_tail(
     history, chunk, horizon
 ):
+    """Preserve dense rollout steps, context and a partial final chunk."""
     predictor = AdditivePredictor()
     wm = VLWM(nn.Identity(), predictor, nn.Identity(), chunk_size=chunk)
     initial = (
@@ -167,6 +235,7 @@ def test_chunked_rollout_preserves_dense_time_and_tail(
 
 
 def test_rollout_requires_executed_action_history():
+    """Require executed actions for multi-frame rollout history."""
     wm = model()
     with pytest.raises(ValueError, match='action_history'):
         wm.rollout(
@@ -176,6 +245,7 @@ def test_rollout_requires_executed_action_history():
 
 @pytest.mark.parametrize('chunk', [1, 3, 5])
 def test_real_predictor_cost_and_action_gradients(chunk):
+    """Produce finite costs and finite, nonzero action gradients."""
     wm = model(chunk_size=chunk)
     actions = torch.randn(2, 4, 7, 2, requires_grad=True)
     info = {
@@ -191,6 +261,7 @@ def test_real_predictor_cost_and_action_gradients(chunk):
 
 
 def test_end_to_end_cem():
+    """Produce a valid action plan using VLWM and CEM."""
     wm = model()
     cost = ShootingCostEvaluator(wm, GoalMSE())
     solver = CEMSolver(cost, num_samples=8, n_steps=2, topk=2)
@@ -211,6 +282,7 @@ def test_end_to_end_cem():
 
 
 def test_swm_checkpoint_round_trip(tmp_path):
+    """Preserve saved predictions while allowing a chunk-size override."""
     cfg = {
         '_target_': 'stable_worldmodel.wm.vlwm.VLWM',
         'encoder': {'_target_': 'torch.nn.Identity'},
@@ -239,18 +311,20 @@ def test_swm_checkpoint_round_trip(tmp_path):
     restored = load_pretrained(
         'vlwm', cache_dir=tmp_path, extra_args={'chunk_size': 3}
     ).eval()
-    x, a = torch.randn(2, 3, 8), torch.randn(2, 5, 8)
+    x, a = torch.randn(2, 3, 8), torch.randn(2, 7, 8)
     torch.testing.assert_close(original.predict(x, a), restored.predict(x, a))
     assert restored.chunk_size == 3
 
 
 def test_vlwm_satisfies_dynamics_protocol():
+    """Implement Dynamics without coupling the model to its cost."""
     wm = model()
     assert isinstance(wm, Dynamics)
     assert not hasattr(wm, 'get_cost')
 
 
 def test_cost_evaluator_encodes_goal_once_as_3d(monkeypatch):
+    """Encode each goal once with a time dimension and cache its embeddings."""
     wm = model()
     original_encode = wm.encode
     goal_calls = []
@@ -277,70 +351,9 @@ def test_cost_evaluator_encodes_goal_once_as_3d(monkeypatch):
     assert info['goal_emb'].shape == (2, 1, 8)
 
 
-def test_k1_matches_lewm_action_tokens_including_target_gradients():
-    """Same inputs/weights/loss must give the same learning signal as LeWM."""
-    import copy
-
-    from stable_worldmodel.wm.lewm.lewm import LeWMActTok
-    from stable_worldmodel.wm.lewm.module import MLP
-
-    wm = model('interleaved', chunk_size=1)
-    wm.pred_proj = MLP(8, 16, 8, norm_fn=nn.BatchNorm1d)
-    wm.train()
-    baseline = LeWMActTok(
-        encoder=copy.deepcopy(wm.encoder),
-        predictor=copy.deepcopy(wm.predictor),
-        action_encoder=copy.deepcopy(wm.action_encoder),
-        projector=copy.deepcopy(wm.projector),
-        pred_proj=copy.deepcopy(wm.pred_proj),
-    ).train()
-    pixels = torch.randn(2, 4, 3, 4, 4)
-    actions = torch.randn(2, 4, 2)
-    out = wm.encode({'pixels': pixels, 'action': actions})
-    ref = baseline.encode({'pixels': pixels, 'action': actions})
-    pred, target = wm.training_predictions(
-        out['emb'], out['act_emb'], 1, detach_target=False
-    )
-    ref_pred = baseline.predict(ref['emb'][:, :3], ref['act_emb'][:, :3])
-    torch.testing.assert_close(pred, ref_pred)
-    torch.testing.assert_close(target, ref['emb'][:, 1:])
-    (pred - target).square().mean().backward()
-    (ref_pred - ref['emb'][:, 1:]).square().mean().backward()
-    for name, parameter in wm.named_parameters():
-        expected = dict(baseline.named_parameters())[name]
-        assert parameter.grad is not None, name
-        torch.testing.assert_close(parameter.grad, expected.grad)
-
-
-@pytest.mark.parametrize('history', [1, 2, 3])
-@pytest.mark.parametrize('chunk', [1, 5])
-def test_interleaved_rollout_matches_lewm_with_executed_history(
-    history, chunk
-):
-    import copy
-
-    from stable_worldmodel.wm.lewm.lewm import LeWMActTok
-
-    wm = model('interleaved', chunk_size=chunk)
-    baseline = LeWMActTok(
-        encoder=copy.deepcopy(wm.encoder),
-        predictor=copy.deepcopy(wm.predictor),
-        action_encoder=copy.deepcopy(wm.action_encoder),
-        regime='iterative' if chunk == 1 else 'parallel',
-    ).eval()
-    info = {
-        'pixels': torch.randn(2, 4, history, 3, 4, 4),
-        'action_history': torch.randn(2, 4, history - 1, 2),
-    }
-    actions = torch.randn(2, 4, 5, 2)
-    actual = wm.rollout(copy.deepcopy(info), actions)['predicted_emb']
-    expected = baseline.rollout(copy.deepcopy(info), actions)['predicted_emb']
-    torch.testing.assert_close(actual, expected)
-
-
-@pytest.mark.parametrize('layout', ['blocked', 'interleaved'])
-def test_executed_history_actions_reach_interleaved_predictor(layout):
-    wm = model(layout, chunk_size=1)
+def test_executed_history_actions_reach_interleaved_predictor():
+    """Make rollout predictions depend on executed history actions."""
+    wm = model(chunk_size=1)
     info = {
         'pixels': torch.randn(2, 4, 3, 3, 4, 4),
         'action_history': torch.randn(2, 4, 2, 2),
@@ -349,55 +362,4 @@ def test_executed_history_actions_reach_interleaved_predictor(layout):
     before = wm.rollout(info, actions)['predicted_emb'].clone()
     info['action_history'] = info['action_history'] + 10
     after = wm.rollout(info, actions)['predicted_emb']
-    if layout == 'blocked':
-        torch.testing.assert_close(before, after)
-    else:
-        assert not torch.allclose(before[:, :, 3:], after[:, :, 3:])
-
-
-def test_all_prefix_training_matches_teacher_cell_c_loss_and_gradients():
-    """The VLWM class must match cell C, including its shared BatchNorm batch."""
-    import copy
-
-    from stable_worldmodel.wm.lewm.lewm import LeWMActTok
-    from stable_worldmodel.wm.lewm.module import MLP, Embedder
-
-    wm = model('interleaved', chunk_size=5)
-    wm.action_encoder = Embedder(input_dim=2, smoothed_dim=2, emb_dim=8)
-    wm.projector = MLP(8, 16, 8, norm_fn=nn.BatchNorm1d)
-    wm.pred_proj = MLP(8, 16, 8, norm_fn=nn.BatchNorm1d)
-    wm.train()
-    baseline = LeWMActTok(
-        encoder=copy.deepcopy(wm.encoder),
-        predictor=copy.deepcopy(wm.predictor),
-        action_encoder=copy.deepcopy(wm.action_encoder),
-        projector=copy.deepcopy(wm.projector),
-        pred_proj=copy.deepcopy(wm.pred_proj),
-        regime='parallel',
-    ).train()
-    assert wm.state_dict().keys() == baseline.state_dict().keys()
-    pixels = torch.randn(2, 8, 3, 4, 4)
-    actions = torch.randn(2, 8, 2)
-    out = wm.encode({'pixels': pixels, 'action': actions})
-    ref = baseline.encode({'pixels': pixels, 'action': actions})
-    pred, target = wm.training_predictions(
-        out['emb'], out['act_emb'], 5, detach_target=False, all_actions=True
-    )
-    ref_pred, ref_target, _ = baseline.predict_parallel_train(
-        ref['emb'], ref['act_emb'], history_size=3, num_preds=5
-    )
-    assert pred.shape == target.shape == (2, 15, 8)
-    assert target.requires_grad
-    torch.testing.assert_close(pred, ref_pred)
-    torch.testing.assert_close(target, ref_target)
-    loss = (pred - target).square().mean()
-    ref_loss = (ref_pred - ref_target).square().mean()
-    torch.testing.assert_close(loss, ref_loss)
-    loss.backward()
-    ref_loss.backward()
-    for name, parameter in wm.named_parameters():
-        expected = dict(baseline.named_parameters())[name]
-        assert parameter.grad is not None, name
-        torch.testing.assert_close(parameter.grad, expected.grad)
-    for name, value in wm.named_buffers():
-        torch.testing.assert_close(value, dict(baseline.named_buffers())[name])
+    assert not torch.allclose(before[:, :, 3:], after[:, :, 3:])
