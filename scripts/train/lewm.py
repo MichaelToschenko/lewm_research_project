@@ -226,6 +226,11 @@ def make_trackio_logger(options):
 
 @hydra.main(version_base=None, config_path='./config', config_name='lewm')
 def run(cfg):
+    # Веса модели создаются раньше, чем spt.Manager сеет глобальный генератор,
+    # поэтому сеем здесь. До 16.11.2026 этого не было: инициализация у всех
+    # прошлых прогонов не была зафиксирована.
+    pl.seed_everything(cfg.seed, workers=True)
+
     #########################
     ##       dataset       ##
     #########################
@@ -261,12 +266,14 @@ def run(cfg):
     transform = spt.data.transforms.Compose(*transforms)
     dataset.transform = transform
 
-    rnd_gen = torch.Generator().manual_seed(cfg.seed)
+    # Разбиение — от split_seed, всё остальное — от seed прогона (см. lewm.yaml).
+    # До 16.11.2026 оба брались из одного генератора от seed.
     train_eps, val_eps, test_eps = split_episodes(
         dataset,
         [cfg.train_split, cfg.val_split, cfg.test_split],
-        generator=rnd_gen,
+        generator=torch.Generator().manual_seed(cfg.split_seed),
     )
+    rnd_gen = torch.Generator().manual_seed(cfg.seed)
     train_set = windows_of(dataset, train_eps, generator=rnd_gen)
     val_set = windows_of(dataset, val_eps, generator=rnd_gen)
     # Тестовые эпизоды в обучении не участвуют вовсе: на них eval_wm.py
@@ -380,6 +387,7 @@ def run(cfg):
         trainer=trainer,
         module=world_model,
         data=data_module,
+        seed=cfg.seed,
         ckpt_path=ckpt_path if ckpt_path.exists() else None,
     )
 
