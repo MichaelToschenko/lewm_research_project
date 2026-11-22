@@ -177,7 +177,7 @@ class Predictor(nn.Module):
             dropout,
         )
 
-    def _interleaved(self, x, c, n, L, K, d, B):
+    def _interleaved(self, x, c, n, L, K, B):
         """Build [s_0, e_0, ..., s_{n-1}, e_{n-1}, e_n, ..., e_{n+K-2}].
 
         c contains L - 1 + K actions starting at e_0. A row with n states
@@ -231,7 +231,7 @@ class Predictor(nn.Module):
         n = num_states[:, None]  # (B, 1)
 
         S, is_state, is_action, state_idx, action_idx, future = (
-            self._interleaved(x, c, n, L, K, d, B)
+            self._interleaved(x, c, n, L, K, B)
         )
 
         state_tok = x.gather(1, state_idx[..., None].expand(B, S, d))

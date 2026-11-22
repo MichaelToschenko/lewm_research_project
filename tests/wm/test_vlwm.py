@@ -32,7 +32,7 @@ class FakeEncoder(nn.Module):
         return SimpleNamespace(last_hidden_state=emb[:, None])
 
 
-def model(chunk_size=3):
+def model(chunk_size=3, **planner_options):
     torch.manual_seed(123)
     return VLWM(
         FakeEncoder(),
@@ -49,6 +49,7 @@ def model(chunk_size=3):
         ),
         nn.Linear(2, 8),
         chunk_size=chunk_size,
+        **planner_options,
     ).eval()
 
 
@@ -303,17 +304,33 @@ def test_swm_checkpoint_round_trip(tmp_path):
             'mlp_dim': 16,
         },
         'chunk_size': 5,
+        'planner': 'p1',
+        'max_chunk_size': 5,
+        'planner_bias': 1.0,
+        'planner_seed': 3072,
     }
     from hydra.utils import instantiate
 
     original = instantiate(cfg).eval()
     save_pretrained(original, 'vlwm', cfg, cache_dir=tmp_path)
     restored = load_pretrained(
-        'vlwm', cache_dir=tmp_path, extra_args={'chunk_size': 3}
+        'vlwm',
+        cache_dir=tmp_path,
+        extra_args={
+            'chunk_size': 3,
+            'planner': 'p3',
+            'max_chunk_size': 3,
+            'planner_bias': 0.5,
+            'planner_seed': 42,
+        },
     ).eval()
     x, a = torch.randn(2, 3, 8), torch.randn(2, 7, 8)
     torch.testing.assert_close(original.predict(x, a), restored.predict(x, a))
     assert restored.chunk_size == 3
+    assert restored.planner == 'p3'
+    assert restored.max_chunk_size == 3
+    assert restored.planner_bias == 0.5
+    assert restored.planner_seed == 42
 
 
 def test_vlwm_satisfies_dynamics_protocol():
@@ -363,3 +380,147 @@ def test_executed_history_actions_reach_interleaved_predictor():
     info['action_history'] = info['action_history'] + 10
     after = wm.rollout(info, actions)['predicted_emb']
     assert not torch.allclose(before[:, :, 3:], after[:, :, 3:])
+
+
+@pytest.mark.parametrize(
+    'horizon,expected', [(0, []), (1, [1]), (5, [3, 2]), (8, [3, 3, 2])]
+)
+def test_p1_chunk_schedule_preserves_fixed_step_behavior(horizon, expected):
+    """Keep fixed-size jumps and clip only the final P1 chunk."""
+    assert model(chunk_size=3)._chunk_sizes(horizon) == expected
+
+
+@pytest.mark.parametrize('planner', ['p2', 'p3'])
+@pytest.mark.parametrize('maximum', [1, 3, 5])
+@pytest.mark.parametrize('horizon', [0, 1, 5, 13])
+def test_random_chunk_schedule_covers_horizon(planner, maximum, horizon):
+    """Cover the full horizon with positive jumps within the learned limit."""
+    wm = model(planner=planner, max_chunk_size=maximum)
+    sizes = wm._chunk_sizes(horizon)
+    assert sum(sizes) == horizon
+    assert all(1 <= size <= maximum for size in sizes)
+
+
+@pytest.mark.parametrize('planner', ['p2', 'p3'])
+def test_planner_rng_is_private_reproducible_and_advances(planner):
+    """Resample on each call without consuming or depending on global RNG."""
+    wm = model(planner=planner, planner_seed=15)
+    global_state = torch.get_rng_state().clone()
+    schedules = [wm._chunk_sizes(20) for _ in range(8)]
+    assert torch.equal(torch.get_rng_state(), global_state)
+    assert len({tuple(s) for s in schedules}) > 1
+    restored = model(planner=planner, planner_seed=15)
+    torch.manual_seed(999)
+    assert [restored._chunk_sizes(20) for _ in range(8)] == schedules
+
+
+@pytest.mark.parametrize('planner', ['p2', 'p3'])
+def test_p2_and_zero_bias_p3_sample_uniform_first_chunks(planner):
+    """Sample uniformly when there is no P3 bias or final-chunk clipping."""
+    wm = model(planner=planner, planner_bias=0, planner_seed=42)
+    first = torch.tensor([wm._chunk_sizes(10)[0] for _ in range(2000)])
+    frequencies = torch.bincount(first - 1, minlength=5) / len(first)
+    torch.testing.assert_close(
+        frequencies, torch.full((5,), 0.2), atol=0.035, rtol=0
+    )
+
+
+def test_p3_softmax_shifts_from_long_to_short_and_clips_tail(monkeypatch):
+    """Apply the agreed P3 logits at each chunk boundary, then clip the tail."""
+    wm = model(planner='p3', max_chunk_size=3)
+    weights = []
+
+    def choose_three(probs, num_samples, generator):
+        assert generator is wm._planner_generator
+        weights.append(probs.clone())
+        return torch.tensor([2])
+
+    monkeypatch.setattr(torch, 'multinomial', choose_three)
+    assert wm._chunk_sizes(5) == [3, 2]
+    torch.testing.assert_close(
+        weights[0],
+        torch.tensor([-1.0, 0.0, 1.0], dtype=torch.float64).softmax(0),
+    )
+    torch.testing.assert_close(
+        weights[1],
+        torch.tensor([0.2, 0.0, -0.2], dtype=torch.float64).softmax(0),
+    )
+
+
+@pytest.mark.parametrize('planner', ['p2', 'p3'])
+def test_random_planners_ignore_p1_chunk_size(planner):
+    """Use Kmax rather than P1's chunk_size for stochastic planners."""
+    wm = model(chunk_size=0, planner=planner, max_chunk_size=3)
+    assert sum(wm._chunk_sizes(11)) == 11
+
+
+@pytest.mark.parametrize(
+    'options',
+    [
+        {'planner': 'unknown'},
+        {'max_chunk_size': 0},
+        {'max_chunk_size': 6},
+        {'max_chunk_size': 2.5},
+        {'planner_bias': -1},
+        {'planner_bias': float('nan')},
+        {'chunk_size': 0},
+        {'chunk_size': 6},
+    ],
+)
+def test_invalid_planning_settings_are_rejected(options):
+    """Reject unsupported planners, invalid jump limits and invalid P3 bias."""
+    with pytest.raises(ValueError):
+        model(**options)
+
+
+def test_planning_limit_cannot_exceed_predictor_training_horizon():
+    """Reject Kmax beyond the predictor's trained action-token capacity."""
+    predictor = AdditivePredictor()
+    predictor.max_actions = 3
+    with pytest.raises(ValueError, match='max_chunk_size'):
+        VLWM(
+            nn.Identity(),
+            predictor,
+            nn.Identity(),
+            chunk_size=3,
+            max_chunk_size=4,
+        )
+
+
+@pytest.mark.parametrize('planner', ['p2', 'p3'])
+def test_random_rollout_shares_one_schedule_across_candidates(
+    planner, monkeypatch
+):
+    """Use one sampled schedule for the entire batch of candidate plans."""
+    predictor = AdditivePredictor()
+    wm = VLWM(
+        nn.Identity(),
+        predictor,
+        nn.Identity(),
+        planner=planner,
+        max_chunk_size=3,
+    )
+    original = wm._chunk_sizes
+    schedules = []
+
+    def record(horizon):
+        sizes = original(horizon)
+        schedules.append(sizes)
+        return sizes
+
+    monkeypatch.setattr(wm, '_chunk_sizes', record)
+    initial = torch.randn(2, 4, 3, 2)
+    actions = torch.randn(2, 4, 11, 2)
+    info = {
+        'pixels': torch.zeros(2, 4, 3, 3, 2, 2),
+        'emb': initial,
+        'action_history': torch.randn(2, 4, 2, 2),
+    }
+    actual = wm.rollout(info, actions)['predicted_emb']
+    expected = torch.cat(
+        [initial, initial[:, :, -1:] + actions.cumsum(dim=2)], dim=2
+    )
+    torch.testing.assert_close(actual, expected)
+    assert len(schedules) == 1
+    assert len(predictor.calls) == len(schedules[0])
+    assert all(context.shape[0] == 8 for context, _ in predictor.calls)

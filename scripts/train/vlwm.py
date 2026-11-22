@@ -1,58 +1,68 @@
 """Train VLWM with SWM's standard module, manager and checkpoint callback."""
 
-import json
 import math
 import os
 from functools import partial
 
 import hydra
 import lightning as pl
-import numpy as np
 import stable_pretraining as spt
 import torch
+from lightning.pytorch.callbacks import Callback
 from lightning.pytorch.loggers import WandbLogger
 from omegaconf import OmegaConf, open_dict
+from stable_pretraining import data as dt
 
 import stable_worldmodel as swm
 from stable_worldmodel.wm.loss import SIGReg
+from stable_worldmodel.wm.utils import save_pretrained
 from stable_worldmodel.wm.vlwm.module import (
     HorizonCurriculum,
     sample_history_lengths,
 )
 
-if __package__:
-    from .lewm import SaveCkptCallback, get_img_preprocessor
-else:
-    from lewm import SaveCkptCallback, get_img_preprocessor
+
+def get_img_preprocessor(source: str, target: str, img_size: int = 224):
+    imagenet_stats = dt.dataset_stats.ImageNet
+    to_image = dt.transforms.ToImage(
+        **imagenet_stats, source=source, target=target
+    )
+    resize = dt.transforms.Resize(img_size, source=source, target=target)
+    return dt.transforms.Compose(to_image, resize)
 
 
-def split_episodes(dataset, fractions, generator):
-    """Split whole episodes so overlapping windows cannot leak into validation."""
-    total = sum(fractions)
-    if abs(total - 1.0) > 1e-6:
-        raise ValueError(f'split fractions must sum to 1, got {total}')
+class SaveCkptCallback(Callback):
+    """Callback to save model checkpoint after each epoch using save_pretrained."""
 
-    episodes = np.unique([ep for ep, _ in dataset.clip_indices])
-    order = episodes[
-        torch.randperm(len(episodes), generator=generator).numpy()
-    ]
-    bounds = np.cumsum([round(f * len(episodes)) for f in fractions[:-1]])
-    return np.split(order, bounds)
+    def __init__(self, run_name, cfg, epoch_interval: int = 1):
+        super().__init__()
+        self.run_name = run_name
+        self.cfg = cfg
+        self.epoch_interval = epoch_interval
+
+    def on_train_epoch_end(self, trainer, pl_module):
+        super().on_train_epoch_end(trainer, pl_module)
+
+        if trainer.is_global_zero:
+            if (trainer.current_epoch + 1) % self.epoch_interval == 0:
+                self._save(pl_module.model, trainer.current_epoch + 1)
+
+            # save final epoch
+            if (trainer.current_epoch + 1) == trainer.max_epochs:
+                self._save(pl_module.model, trainer.current_epoch + 1)
+
+    def _save(self, model, epoch):
+        save_pretrained(
+            model,
+            run_name=self.run_name,
+            config=self.cfg,
+            filename=f'weights_epoch_{epoch}.pt',
+        )
 
 
-def windows_of(dataset, episodes, generator=None):
-    """Select episode windows and mix their order for representative SIGReg batches."""
-    window_episode = np.array([ep for ep, _ in dataset.clip_indices])
-    keep = np.nonzero(np.isin(window_episode, episodes))[0]
-    if generator is not None:
-        keep = keep[torch.randperm(len(keep), generator=generator).numpy()]
-    return torch.utils.data.Subset(dataset, keep.tolist())
-
-
-def vlwm_forward(self, batch, stage, cfg, img_preprocessor):
+def vlwm_forward(self, batch, stage, cfg):
     """Identical task sampling and SIGReg for training and validation."""
     is_training = stage in ('fit', 'train')
-    batch['pixels'] = img_preprocessor(batch['pixels'])
     batch['action'] = torch.nan_to_num(batch['action'], nan=0.0)
     output = self.model.encode(batch)
     emb, acts = output['emb'], output['act_emb']
@@ -103,6 +113,15 @@ def vlwm_forward(self, batch, stage, cfg, img_preprocessor):
             on_epoch=True,
             batch_size=int(selected.sum()),
         )
+    for history in histories.unique():
+        selected = histories == history
+        self.log(
+            f'{stage}/pred_loss_h{int(history)}',
+            errors[selected].mean(),
+            on_step=False,
+            on_epoch=True,
+            batch_size=int(selected.sum()),
+        )
     if is_training:
         self.log(
             f'{stage}/horizon',
@@ -133,19 +152,24 @@ def run(cfg):
         name, cache_dir=os.environ.get('LOCAL_DATASET_DIR'), **dataset_cfg
     )
     transforms = [
+        get_img_preprocessor(
+            source='pixels', target='pixels', img_size=cfg.img_size
+        )
+    ]
+    transforms.extend(
         swm.data.column_normalizer(dataset, col, col)
         for col in cfg.data.dataset.keys_to_load
         if not col.startswith('pixels')
-    ]
+    )
     dataset.transform = spt.data.transforms.Compose(*transforms)
     with open_dict(cfg):
         cfg.action_dim = cfg.data.dataset.frameskip * dataset.get_dim('action')
     generator = torch.Generator().manual_seed(cfg.seed)
-    train_eps, val_eps, test_eps = split_episodes(
-        dataset, [cfg.train_split, cfg.val_split, cfg.test_split], generator
+    train_set, val_set = spt.data.random_split(
+        dataset,
+        lengths=[cfg.train_split, 1 - cfg.train_split],
+        generator=generator,
     )
-    train_set = windows_of(dataset, train_eps, generator)
-    val_set = windows_of(dataset, val_eps, generator)
     loader_options = dict(cfg.loader)
     if loader_options['num_workers'] == 0:
         loader_options.update(persistent_workers=False, prefetch_factor=None)
@@ -153,8 +177,6 @@ def run(cfg):
         train_set, generator=generator, **loader_options
     )
     val_options = {**loader_options, 'shuffle': False, 'drop_last': False}
-    if val_options['num_workers'] == 0:
-        val_options.update(persistent_workers=False, prefetch_factor=None)
     val = torch.utils.data.DataLoader(val_set, **val_options)
     if not len(train):
         raise ValueError('training split is smaller than one batch')
@@ -163,15 +185,6 @@ def run(cfg):
         / cfg.output_model_name
     )
     run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / 'split.json').write_text(
-        json.dumps(
-            {
-                'train': train_eps.tolist(),
-                'val': val_eps.tolist(),
-                'test': test_eps.tolist(),
-            }
-        )
-    )
     OmegaConf.save(cfg, run_dir / 'training_config.yaml')
     model = hydra.utils.instantiate(cfg.model)
     if cfg.encoder_grad_ckpt:
@@ -185,11 +198,7 @@ def run(cfg):
     module = spt.Module(
         model=model,
         sigreg=SIGReg(**cfg.loss.sigreg.kwargs),
-        forward=partial(
-            vlwm_forward,
-            cfg=cfg,
-            img_preprocessor=get_img_preprocessor(cfg.img_size),
-        ),
+        forward=partial(vlwm_forward, cfg=cfg),
         optim={
             'optimizer': dict(cfg.optimizer),
             # spt resolves warmup/max_steps from Trainer.estimated_stepping_batches.

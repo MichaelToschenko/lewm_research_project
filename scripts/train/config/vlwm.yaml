@@ -4,14 +4,12 @@ defaults:
   - data: pusht
 
 output_model_name: vlwm_pusht
-subdir: vlwm
+subdir: ${hydra:job.id}
 
 action_dim: ???
 encoder_grad_ckpt: true
 num_workers: 2
 train_split: 0.9
-val_split: 0.05
-test_split: 0.05
 seed: 3072
 img_size: 224
 patch_size: 14
@@ -55,6 +53,10 @@ curriculum:
 model:
   _target_: stable_worldmodel.wm.vlwm.VLWM
   chunk_size: 5
+  planner: p1
+  max_chunk_size: 5
+  planner_bias: 1.0
+  planner_seed: 3072
   encoder:
     _target_: stable_pretraining.backbone.utils.vit_hf
     size: ${encoder_scale}
