@@ -1,0 +1,108 @@
+defaults:
+  - _self_
+  - launcher: local
+  - data: pusht
+
+output_model_name: vlwm_pusht
+subdir: vlwm
+
+action_dim: ???
+encoder_grad_ckpt: true
+num_workers: 2
+train_split: 0.9
+val_split: 0.05
+test_split: 0.05
+seed: 3072
+img_size: 224
+patch_size: 14
+encoder_scale: tiny
+embed_dim: 192
+
+trainer:
+  max_epochs: 10
+  max_steps: -1
+  devices: 1
+  accelerator: gpu
+  precision: bf16-mixed
+  log_every_n_steps: 10
+  num_sanity_val_steps: 1
+  gradient_clip_val: 1.0
+
+loader:
+  batch_size: 128
+  num_workers: ${num_workers}
+  drop_last: True
+  persistent_workers: True
+  prefetch_factor: 1
+  pin_memory: True
+  shuffle: True
+
+optimizer:
+  type: AdamW
+  lr: 5e-5
+  weight_decay: 1e-3
+
+wm:
+  max_horizon: 5
+  num_preds: ${wm.max_horizon}
+  history_size: 3
+  # Weights for history lengths 1, 2, 3; fixed proportions per batch.
+  history_weights: [0.3, 0.1, 0.6]
+
+curriculum:
+  epochs: 2
+
+model:
+  _target_: stable_worldmodel.wm.vlwm.VLWM
+  chunk_size: 5
+  encoder:
+    _target_: stable_pretraining.backbone.utils.vit_hf
+    size: ${encoder_scale}
+    patch_size: ${patch_size}
+    image_size: ${img_size}
+    pretrained: false
+    use_mask_token: false
+  predictor:
+    _target_: stable_worldmodel.wm.vlwm.module.Predictor
+    max_actions: ${wm.max_horizon}
+    num_frames: ${wm.history_size}
+    input_dim: ${embed_dim}
+    hidden_dim: ${embed_dim}
+    output_dim: ${embed_dim}
+    depth: 6
+    heads: 16
+    mlp_dim: 2048
+    dim_head: 64
+    dropout: 0.1
+    emb_dropout: 0.0
+  action_encoder:
+    _target_: stable_worldmodel.wm.lewm.module.Embedder
+    input_dim: ${action_dim}
+    emb_dim: ${embed_dim}
+  projector:
+    _target_: stable_worldmodel.wm.lewm.module.MLP
+    input_dim: ${embed_dim}
+    output_dim: ${embed_dim}
+    hidden_dim: 2048
+    norm_fn:
+      _target_: torch.nn.BatchNorm1d
+      _partial_: true
+  pred_proj:
+    _target_: stable_worldmodel.wm.lewm.module.MLP
+    input_dim: ${embed_dim}
+    output_dim: ${embed_dim}
+    hidden_dim: 2048
+    norm_fn:
+      _target_: torch.nn.BatchNorm1d
+      _partial_: true
+
+loss:
+  sigreg:
+    weight: 0.09
+    kwargs:
+      knots: 17
+      num_proj: 1024
+
+hydra:
+  run:
+    dir: outputs/vlwm/${now:%Y-%m-%d_%H-%M-%S}
