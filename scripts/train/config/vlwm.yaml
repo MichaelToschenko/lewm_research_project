@@ -51,6 +51,7 @@ curriculum:
 
 model:
   _target_: stable_worldmodel.wm.vlwm.VLWM
+  # Planning only; edit in the checkpoint's config.json to change at eval.
   chunk_size: ${wm.max_horizon}
   planner: p1
   max_chunk_size: ${wm.max_horizon}
