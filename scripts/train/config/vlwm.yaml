@@ -51,9 +51,9 @@ curriculum:
 
 model:
   _target_: stable_worldmodel.wm.vlwm.VLWM
-  chunk_size: 5
+  chunk_size: ${wm.max_horizon}
   planner: p1
-  max_chunk_size: 5
+  max_chunk_size: ${wm.max_horizon}
   planner_bias: 1.0
   planner_seed: 3072
   encoder:

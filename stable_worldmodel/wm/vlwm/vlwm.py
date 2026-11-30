@@ -40,20 +40,20 @@ class VLWM(nn.Module):
         self.planner = planner.lower()
         if self.planner not in ('p1', 'p2', 'p3'):
             raise ValueError('planner must be p1, p2 or p3')
-        learned_limit = min(5, predictor.max_actions)
+        learned_limit = predictor.max_actions
         if (
             not isinstance(max_chunk_size, int)
             or not 1 <= max_chunk_size <= learned_limit
         ):
             raise ValueError(
-                'max_chunk_size must be in 1..min(5, predictor.max_actions)'
+                'max_chunk_size must be in 1..predictor.max_actions'
             )
         if self.planner == 'p1' and (
             not isinstance(chunk_size, int)
             or not 1 <= chunk_size <= learned_limit
         ):
             raise ValueError(
-                'chunk_size must be in 1..min(5, predictor.max_actions) for p1'
+                'chunk_size must be in 1..predictor.max_actions for p1'
             )
         if not math.isfinite(planner_bias) or planner_bias < 0:
             raise ValueError('planner_bias must be finite and nonnegative')
