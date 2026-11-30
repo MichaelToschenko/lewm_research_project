@@ -60,23 +60,12 @@ class SaveCkptCallback(Callback):
         )
 
 
-def vlwm_forward(self, batch, stage, cfg):
+def vlwm_forward(self, batch, stage, cfg, curriculum):
     """Identical task sampling and SIGReg for training and validation."""
     is_training = stage in ('fit', 'train')
     batch['action'] = torch.nan_to_num(batch['action'], nan=0.0)
     output = self.model.encode(batch)
     emb, acts = output['emb'], output['act_emb']
-    # Resolve the actual train loader even during Lightning's sanity validation.
-    _ = self.trainer.estimated_stepping_batches
-    steps_per_epoch = math.ceil(
-        self.trainer.num_training_batches
-        / self.trainer.accumulate_grad_batches
-    )
-    curriculum = HorizonCurriculum(
-        cfg.wm.max_horizon,
-        max(1, math.ceil(cfg.curriculum.epochs * steps_per_epoch)),
-        cfg.seed,
-    )
     horizons = curriculum.sample(
         self.global_step, emb.size(0), batch.get('batch_idx', 0)
     ).to(emb.device)
@@ -180,6 +169,11 @@ def run(cfg):
     val = torch.utils.data.DataLoader(val_set, **val_options)
     if not len(train):
         raise ValueError('training split is smaller than one batch')
+    curriculum = HorizonCurriculum(
+        cfg.wm.max_horizon,
+        max(1, math.ceil(cfg.curriculum.epochs * len(train))),
+        cfg.seed,
+    )
     run_dir = (
         swm.data.get_cache_dir(sub_folder='checkpoints')
         / cfg.output_model_name
@@ -198,7 +192,7 @@ def run(cfg):
     module = spt.Module(
         model=model,
         sigreg=SIGReg(**cfg.loss.sigreg.kwargs),
-        forward=partial(vlwm_forward, cfg=cfg),
+        forward=partial(vlwm_forward, cfg=cfg, curriculum=curriculum),
         optim={
             'optimizer': dict(cfg.optimizer),
             # spt resolves warmup/max_steps from Trainer.estimated_stepping_batches.
