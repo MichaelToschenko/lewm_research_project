@@ -17,8 +17,7 @@ encoder_scale: tiny
 embed_dim: 192
 
 trainer:
-  max_epochs: 10
-  max_steps: -1
+  max_epochs: 100
   devices: 1
   accelerator: gpu
   precision: bf16-mixed

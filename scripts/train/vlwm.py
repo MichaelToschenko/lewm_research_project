@@ -189,14 +189,18 @@ def run(cfg):
         raise ValueError(
             'history_weights must have one entry per history length'
         )
+    total_steps = cfg.trainer.max_epochs * len(train)
     module = spt.Module(
         model=model,
         sigreg=SIGReg(**cfg.loss.sigreg.kwargs),
         forward=partial(vlwm_forward, cfg=cfg, curriculum=curriculum),
         optim={
             'optimizer': dict(cfg.optimizer),
-            # spt resolves warmup/max_steps from Trainer.estimated_stepping_batches.
-            'scheduler': 'LinearWarmupCosineAnnealingLR',
+            'scheduler': {
+                'type': 'LinearWarmupCosineAnnealingLR',
+                'warmup_steps': max(1, int(0.01 * total_steps)),
+                'max_steps': total_steps,
+            },
             'interval': 'step',
         },
     )
