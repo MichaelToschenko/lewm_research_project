@@ -80,19 +80,12 @@ def vlwm_forward(self, batch, stage, cfg, curriculum):
     with torch.autocast(device_type=emb.device.type, enabled=False):
         reg = self.sigreg(emb.float().transpose(0, 1))
     loss = pred_loss + cfg.loss.sigreg.weight * reg
-    for name, value in {
-        'loss': loss,
-        'pred_loss': pred_loss,
-        'sigreg_loss': reg,
-    }.items():
-        self.log(
-            f'{stage}/{name}',
-            value,
-            on_step=is_training,
-            on_epoch=True,
-            batch_size=emb.size(0),
-            prog_bar=name == 'loss',
-        )
+    losses = {'loss': loss, 'pred_loss': pred_loss, 'sigreg_loss': reg}
+    self.log_dict(
+        {f'{stage}/{k}': v.detach() for k, v in losses.items()},
+        on_step=True,
+        sync_dist=True,
+    )
     for k in horizons.unique():
         selected = horizons == k
         self.log(
@@ -195,13 +188,16 @@ def run(cfg):
         sigreg=SIGReg(**cfg.loss.sigreg.kwargs),
         forward=partial(vlwm_forward, cfg=cfg, curriculum=curriculum),
         optim={
-            'optimizer': dict(cfg.optimizer),
-            'scheduler': {
-                'type': 'LinearWarmupCosineAnnealingLR',
-                'warmup_steps': max(1, int(0.01 * total_steps)),
-                'max_steps': total_steps,
+            'model_opt': {
+                'modules': 'model',
+                'optimizer': dict(cfg.optimizer),
+                'scheduler': {
+                    'type': 'LinearWarmupCosineAnnealingLR',
+                    'warmup_steps': max(1, int(0.01 * total_steps)),
+                    'max_steps': total_steps,
+                },
+                'interval': 'step',
             },
-            'interval': 'step',
         },
     )
     logger = False

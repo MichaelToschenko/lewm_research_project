@@ -8,7 +8,7 @@ subdir: ${hydra:job.id}
 
 action_dim: ???
 encoder_grad_ckpt: true
-num_workers: 2
+num_workers: 6
 train_split: 0.9
 seed: 3072
 img_size: 224
@@ -30,7 +30,7 @@ loader:
   num_workers: ${num_workers}
   drop_last: True
   persistent_workers: True
-  prefetch_factor: 1
+  prefetch_factor: 3
   pin_memory: True
   shuffle: True
 
