@@ -47,7 +47,8 @@ class StudentPriorCost(ShootingCostEvaluator):
         assert prefix_actions is None, 'тёплый старт с префиксом не поддержан'
         device = next(self.student.parameters()).device
         emb = self.model.encode({'pixels': info['pixels'][:, -1:].to(device)})
-        goal = self.model.encode({'pixels': info['goal'][:, :1].to(device)})
+        # последний кадр цели — тот, с которым сравнивает GoalMSE
+        goal = self.model.encode({'pixels': info['goal'][:, -1:].to(device)})
         plan = self.student(emb['emb'][:, 0], goal['emb'][:, 0])
         # короткий план решатель молча дополнил бы нулями
         assert plan.shape[1] >= horizon, 'план ученика короче горизонта'

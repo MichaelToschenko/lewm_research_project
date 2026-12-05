@@ -101,7 +101,11 @@ def collect(cfg, model, ds, episodes, n, rng):
         x, g = frames(ep[b], t[b]), frames(ep[b], t[b] + k[b])
         # ключ action нужен кодированию цели (flat_goal_encode его убирает),
         # значение перезапишет rollout
-        info = {'pixels': x, 'goal': g, 'action': torch.zeros(len(x), 1, 2)}
+        info = {
+            'pixels': x,
+            'goal': g,
+            'action': torch.zeros(len(x), 1, actions.shape[1]),
+        }
         (snaps,) = solver.solve(info)['callbacks'][snapshots.output_key]
         out['emb'].append(model.encode({'pixels': x})['emb'][:, 0].cpu())
         out['goal_emb'].append(model.encode({'pixels': g})['emb'][:, 0].cpu())
@@ -212,8 +216,7 @@ def run(cfg):
                 'val_teacher_mse': val[1],
             }
         )
-        if (epoch + 1) % 10 == 0:
-            print(log[-1], flush=True)
+        print(log[-1], flush=True)
 
     swm.wm.utils.save_pretrained(
         student, cfg.output_model_name, config=arch, filename='student.pt'
