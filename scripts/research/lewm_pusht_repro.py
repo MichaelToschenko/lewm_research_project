@@ -41,8 +41,7 @@ from pathlib import Path
 
 
 # Скрипт лежит в stable-worldmodel/scripts/research/, рядом с репозиторием —
-# папка experiments (не под git): /root/ на vast.ai, ~/stable-wm/ на caradhras,
-# корень проекта на ноутбуке.
+# папка experiments (не под git), на любой машине.
 REPO = Path(__file__).resolve().parents[2]
 
 # Результаты прогонов — в experiments/runs рядом с репозиторием, не в git.
