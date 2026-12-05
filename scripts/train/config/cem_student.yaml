@@ -1,0 +1,36 @@
+# Ученик для CEM (scripts/train/cem_student.py)
+
+# world model в кэше чекпойнтов; рядом с ней лежит split.json
+world_model: lewm_s0/weights_epoch_10.pt
+dataset_name: pusht_expert_train.lance
+output_model_name: cem_student  # ученик: <кэш>/checkpoints/<имя>/student.pt
+seed: 0
+
+data:
+  # в кэше swm; если файл уже есть, данные не собираются заново
+  cache: cem_student/teacher.pt
+  n_train: 20000
+  n_val: 1000
+  k_min: 25  # цель — кадр через k шагов; не ближе длины плана (25 шагов)
+  k_max: 100
+
+teacher:  # CEM как в scripts/plan/config/solver/cem.yaml
+  snapshots: [3, 10, 30]  # итерации, где пишем кандидатов: «сила учителя»
+  num_samples: 300
+  topk: 30
+  var_scale: 1.0
+  batch_size: 128  # задач за один вызов CEM
+
+loss:
+  alpha: 0.5  # вес плана эксперта; 1 − alpha — вес цели учителя
+  # температура цели учителя в единицах std стоимости; 0 — лучший кандидат
+  tau: 0.3
+  teacher_iters: 30  # какой из снимков учителя брать
+
+train:
+  # дальше ученик переобучается: на отложенных демонстрациях val MSE
+  # растёт уже после 3–5-й эпохи
+  epochs: 5
+  batch_size: 256
+  lr: 1e-3
+  weight_decay: 1e-4

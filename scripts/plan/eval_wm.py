@@ -126,7 +126,13 @@ def run(cfg: DictConfig):
             model.predictor = torch.compile(model.predictor)
         config = swm.PlanConfig(**cfg.plan_config)
         objective = hydra.utils.instantiate(cfg.objective)
-        cost = swm.planning.ShootingCostEvaluator(model, objective)
+        if cfg.get('student'):
+            # CEM начинает поиск с плана ученика (planning/student.py)
+            student = swm.wm.utils.load_pretrained(cfg.student)
+            student = student.to('cuda').eval()
+            cost = swm.planning.StudentPriorCost(model, objective, student)
+        else:
+            cost = swm.planning.ShootingCostEvaluator(model, objective)
         solver = hydra.utils.instantiate(cfg.solver, cost=cost)
         policy = swm.policy.WorldModelPolicy(
             solver=solver, config=config, process=process, transform=transform
@@ -169,15 +175,17 @@ def run(cfg: DictConfig):
     valid_mask = dataset.get_col_data('step_idx') <= max_start_per_row
 
     # Обучение кладёт рядом с чекпойнтами разбиение по эпизодам. Если оно есть,
-    # стартовые состояния берём только из тестовых эпизодов — тех, которых
-    # модель не видела ни в обучении, ни в валидации.
+    # стартовые состояния берём только из эпизодов части eval.split — по
+    # умолчанию тестовых, которых модель не видела ни в обучении, ни в
+    # валидации.
     split_path = results_path / 'split.json'
+    split = cfg.eval.get('split', 'test')
     if split_path.exists():
-        test_episodes = json.loads(split_path.read_text())['test']
-        valid_mask &= np.isin(dataset.get_col_data(col_name), test_episodes)
+        split_episodes = json.loads(split_path.read_text())[split]
+        valid_mask &= np.isin(dataset.get_col_data(col_name), split_episodes)
         print(
-            f'[eval] using held-out split: {len(test_episodes)} test episodes '
-            f'(from {split_path})'
+            f'[eval] using held-out split: {len(split_episodes)} '
+            f'{split} episodes (from {split_path})'
         )
     else:
         print(
@@ -212,10 +220,12 @@ def run(cfg: DictConfig):
     world.set_policy(policy)
 
     results_path.mkdir(parents=True, exist_ok=True)
-    print(
-        f'[eval] saving videos to {results_path.resolve()} '
-        '(one env_{i}.mp4 per env)'
-    )
+    video = results_path if cfg.eval.get('video', True) else None
+    if video:
+        print(
+            f'[eval] saving videos to {results_path.resolve()} '
+            '(one env_{i}.mp4 per env)'
+        )
 
     autocast_ctx = torch.autocast(
         device_type='cuda',
@@ -241,7 +251,7 @@ def run(cfg: DictConfig):
                 callables=OmegaConf.to_container(
                     cfg.eval.get('callables'), resolve=True
                 ),
-                video=results_path,
+                video=video,
             )
         print('Warmup done.')
         if cem_log is not None:
@@ -258,12 +268,13 @@ def run(cfg: DictConfig):
             callables=OmegaConf.to_container(
                 cfg.eval.get('callables'), resolve=True
             ),
-            video=results_path,
+            video=video,
         )
     end_time = time.time()
 
     print(metrics)
-    print(f'[eval] videos saved to {results_path.resolve()}')
+    if video:
+        print(f'[eval] videos saved to {results_path.resolve()}')
 
     if cem_log is not None:
         stem = Path(cfg.policy).stem
@@ -289,6 +300,19 @@ def run(cfg: DictConfig):
 
     results_path = results_path / cfg.output.filename
     results_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # исходы по стартам рядом с текстовым отчётом — для парных сравнений;
+    # в отличие от него не дописывается, а перезаписывается
+    results_path.with_suffix('.json').write_text(
+        json.dumps(
+            {
+                'success_rate': metrics['success_rate'],
+                'episode_successes': metrics['episode_successes'].tolist(),
+                'episodes': eval_episodes.tolist(),
+                'start_steps': eval_start_idx.tolist(),
+            }
+        )
+    )
 
     with results_path.open('a') as f:
         f.write('\n')  # separate from previous runs

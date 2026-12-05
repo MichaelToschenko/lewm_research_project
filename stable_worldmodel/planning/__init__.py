@@ -31,6 +31,7 @@ from stable_worldmodel.planning.solver import (
     PredictiveSamplingSolver,
     Solver,
 )
+from stable_worldmodel.planning.student import PlanStudent, StudentPriorCost
 
 # Re-exported from stable_worldmodel.protocols (their canonical home) so that
 # ``from stable_worldmodel.planning import Objective, Dynamics`` keeps working.
@@ -55,9 +56,11 @@ __all__ = [
     'MPPISolver',
     'Objective',
     'PGDSolver',
+    'PlanStudent',
     'PredictiveSamplingSolver',
     'ShootingCostEvaluator',
     'Solver',
+    'StudentPriorCost',
     'WeightedSum',
     'default_goal_encode',
     'flat_goal_encode',

@@ -18,6 +18,9 @@ dataset:
 
 seed: 42
 policy: random # ckpt name or random
+# ученик для CEM (planning/student.py): путь в кэше чекпойнтов; его план —
+# стартовое среднее CEM вместо нулевого
+student: null
 
 plan_config:
   horizon: 5
@@ -34,6 +37,8 @@ eval:
   eval_budget: 50
   img_size: 224
   dataset_name: pusht_expert_train.h5
+  split: test  # часть split.json, из эпизодов которой берутся старты
+  video: true
   callables:
     # -- set state
     - method: _set_state
