@@ -137,7 +137,7 @@ celerybeat.pid
 # Environments
 .env
 .venv
-env/
+/env/
 venv/
 ENV/
 env.bak/
@@ -212,6 +212,12 @@ logs/
 **/__pycache__/**
 **/*.pyc
 !scripts/minerl.sh
+!scripts/**/*.sh
+.DS_Store
+*.pt
+*.ckpt
+*.h5
+runs/
 
 outputs/
 multirun/
