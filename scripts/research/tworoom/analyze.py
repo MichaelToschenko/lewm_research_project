@@ -85,6 +85,26 @@ def _seed_from_dir(root: Path) -> int:
     return int(m.group(1))
 
 
+def _find_episodes(base: Path, row: int) -> Path | None:
+    """Locate episodes.parquet for `row` across eval.py and campaign layouts."""
+    direct = (
+        base / f'row{row}' / 'episodes.parquet',
+        base / f'row_{row}' / 'episodes.parquet',
+        base / 'runs' / 'R' / f'row{row}' / 'episodes.parquet',
+        base / 'runs' / 'SH' / f'row{row}' / 'episodes.parquet',
+    )
+    for path in direct:
+        if path.exists():
+            return path
+    runs_dir = base / 'runs'
+    if runs_dir.is_dir():
+        for pattern in (f'r{row}_*/episodes.parquet', f'*/r{row}_*/episodes.parquet', f'*/row{row}/episodes.parquet'):
+            matches = sorted(runs_dir.glob(pattern))
+            if matches:
+                return matches[0]
+    return None
+
+
 def collect_per_seed(roots: list[Path], shared_root: Path | None, ks: list[int]) -> pd.DataFrame:
     """Read episode logs from per-seed result directories into a flat DataFrame."""
     records = []
@@ -92,8 +112,8 @@ def collect_per_seed(roots: list[Path], shared_root: Path | None, ks: list[int])
         seed = _seed_from_dir(root)
         for row in ROWS:
             base = shared_root if (shared_root and row in MODEL_FREE_ROWS) else root
-            ep_path = base / f'row{row}' / 'episodes.parquet'
-            if not ep_path.exists():
+            ep_path = _find_episodes(base, row)
+            if ep_path is None:
                 continue
             df = pd.read_parquet(ep_path)
             df = df[df['k'].isin(ks)]
@@ -102,11 +122,13 @@ def collect_per_seed(roots: list[Path], shared_root: Path | None, ks: list[int])
                     'seed': seed,
                     'row': row,
                     'k': int(k),
-                    'n': int(len(grp)),
+                    'n': len(grp),
                     'solved': int(grp['solved'].sum()),
                     'success_pct': float(100.0 * grp['solved'].mean()),
                     'model_free': row in MODEL_FREE_ROWS,
                 })
+    if not records:
+        raise ValueError(f'No episode logs found under roots={roots} (shared_root={shared_root}) for ks={ks}')
     return pd.DataFrame(records).sort_values(['seed', 'row', 'k']).reset_index(drop=True)
 
 

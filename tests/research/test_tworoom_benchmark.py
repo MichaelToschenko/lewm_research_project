@@ -13,7 +13,9 @@ import pytest
 import torch
 
 from scripts.research import run as run_cli
-from scripts.research.tworoom import analyze, eval as tw_eval, geometry as G
+from scripts.research.tworoom import analyze
+from scripts.research.tworoom import eval as tw_eval
+from scripts.research.tworoom import geometry as G
 from scripts.train.lewm import load_episode_splits
 from stable_worldmodel.envs.two_room import collision as CL
 
@@ -149,7 +151,28 @@ def test_load_episode_splits_list_of_tuples_and_shuffle(tmp_path: Path):
         load_episode_splits(str(tmp_path), ds)
 
 
-def test_eval_scaler_linear_probe_and_streaming_grid():
+def test_analyze_collect_layouts_and_empty_error(tmp_path: Path):
+    ep = pd.DataFrame({'k': [25, 25], 'solved': [True, False]})
+    s0 = tmp_path / 'run_s0'
+    for rel in ('row_1', 'runs/r2_sim_lat_cem', 'runs/R/row3'):
+        p = s0 / rel
+        p.mkdir(parents=True)
+        ep.to_parquet(p / 'episodes.parquet', index=False)
+    shared = tmp_path / 'shared_v1'
+    (shared / 'runs' / 'SH' / 'row4').mkdir(parents=True)
+    ep.to_parquet(shared / 'runs' / 'SH' / 'row4' / 'episodes.parquet', index=False)
+
+    df = analyze.collect_per_seed([s0], shared, ks=[25])
+    assert sorted(df['row'].tolist()) == [1, 2, 3, 4]
+    assert np.allclose(df['success_pct'], 50.0)
+
+    empty = tmp_path / 'empty_s1'
+    empty.mkdir()
+    with pytest.raises(ValueError, match='No episode logs found'):
+        analyze.collect_per_seed([empty], None, ks=[25])
+
+
+def test_eval_scaler_reference_1nn_and_streaming_grid(tmp_path: Path):
     scaler = tw_eval.ActionScaler(mean=np.array([0.2, -0.2]), scale=np.array([0.5, 0.5]))
     plans = np.zeros((2, 5, 2), dtype=np.float32)
     norm = scaler.env_to_norm(plans)
@@ -188,7 +211,19 @@ def test_eval_scaler_linear_probe_and_streaming_grid():
     assert np.isclose(cost, 0.0, atol=1e-6)
     assert np.allclose(plan, np.tile([1.0, -1.0], (10, 1)))
 
-    # LinearProbe recovers an exact affine map from latents to 2D coordinates.
-    probe = tw_eval.LinearProbe(coef=np.eye(2), intercept=np.array([10.0, 20.0]), device=torch.device('cpu'))
-    xy = probe.predict_xy(torch.tensor([[1.0, 2.0], [3.0, 4.0]]))
-    assert np.allclose(xy, [[11.0, 22.0], [13.0, 24.0]])
+    # Reference 1-NN reader: chunked lookup, tie-breaking (lowest index), save/load round-trip, empty batch.
+    nodes = np.array([[20.0, 20.0], [40.0, 60.0], [160.0, 180.0]], dtype=np.float64)
+    latents = np.array([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [10.0, 10.0, 10.0]], dtype=np.float32)
+    ref = tw_eval.Reference(nodes, latents, device=torch.device('cpu'), chunk_size=2, shortlist=2)
+    ref_path = tmp_path / 'ref.npz'
+    ref.save(ref_path)
+    loaded = tw_eval.Reference.load(ref_path, device=torch.device('cpu'), chunk_size=2)
+
+    queries = torch.tensor([[0.1, 0.0, 0.0], [1.0, 0.0, 0.0], [9.5, 10.2, 10.1]], dtype=torch.float32)
+    # [1.0, 0, 0] is equidistant from node 0 and node 1 -> lowest index (0) wins.
+    assert loaded.nearest_idx(queries).tolist() == [0, 0, 2]
+    assert np.allclose(loaded.predict_xy(queries), [[20.0, 20.0], [20.0, 20.0], [160.0, 180.0]])
+    assert loaded.predict_xy(torch.empty((0, 3))).shape == (0, 2)
+
+    with pytest.raises(ValueError, match='empty'):
+        tw_eval.Reference(np.empty((0, 2)), np.empty((0, 3)), device=torch.device('cpu'))

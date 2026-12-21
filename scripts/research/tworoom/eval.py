@@ -13,8 +13,9 @@ import numpy as np
 import pandas as pd
 import torch
 from stable_pretraining import data as dt
-from stable_worldmodel.wm.utils import load_pretrained
 from torchvision.transforms import v2
+
+from stable_worldmodel.wm.utils import load_pretrained
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[3])
 if _REPO_ROOT not in sys.path:
@@ -136,33 +137,68 @@ class LeWMEvaluator:
         return z[:, 0]
 
 
-class LinearProbe:
-    """Linear readout mapping predicted latents z (N, D) to 2D agent coordinates (N, 2)."""
+class Reference:
+    """2 px free-space lattice 1-NN position reader mapping latents (B, D) -> 2D coords (B, 2)."""
 
-    def __init__(self, coef: np.ndarray, intercept: np.ndarray, device: torch.device):
-        self.w = torch.as_tensor(np.asarray(coef, dtype=np.float32).T, device=device)  # (D, 2)
-        self.b = torch.as_tensor(np.asarray(intercept, dtype=np.float32), device=device)  # (2,)
+    def __init__(
+        self,
+        nodes: np.ndarray,
+        latents: np.ndarray,
+        device: torch.device,
+        chunk_size: int = 1024,
+        shortlist: int = 16,
+    ):
+        self.nodes = np.asarray(nodes, dtype=np.float64)
+        if len(self.nodes) == 0:
+            raise ValueError('Reference lattice cannot be empty')
+        self.latents = torch.as_tensor(np.asarray(latents, dtype=np.float32), device=device)
+        self.norms = (self.latents * self.latents).sum(dim=1)
+        self.chunk_size = int(chunk_size)
+        self.shortlist = min(int(shortlist), len(self.nodes))
 
     @classmethod
-    def load(cls, path: Path, device: torch.device) -> LinearProbe:
-        z = np.load(path, allow_pickle=False)
-        return cls(z['coef'], z['intercept'], device=device)
-
-    @classmethod
-    def fit_on_grid(cls, lm: LeWMEvaluator, env, grid_step: float = 4.0) -> LinearProbe:
+    def build(
+        cls,
+        lm: LeWMEvaluator,
+        env,
+        grid_step: float = 2.0,
+        render_chunk: int = 1024,
+    ) -> Reference:
         xs = np.arange(G.GEOM.lo, G.GEOM.hi + 0.5 * grid_step, grid_step)
         xx, yy = np.meshgrid(xs, xs, indexing='ij')
         pts = np.c_[xx.ravel(), yy.ravel()]
         nodes = pts[G.is_free(pts)].astype(np.float64)
-        frames = np.stack([_render_at(env, p) for p in nodes], axis=0)
-        latents = lm.encode_frames(frames).float().cpu().numpy().astype(np.float64)
-        design = np.hstack([latents, np.ones((len(latents), 1), dtype=np.float64)])
-        sol, *_ = np.linalg.lstsq(design, nodes, rcond=None)
-        return cls(sol[:-1].T, sol[-1], device=lm.device)
+        parts = []
+        for i0 in range(0, len(nodes), render_chunk):
+            frames = np.stack([_render_at(env, p) for p in nodes[i0 : i0 + render_chunk]], axis=0)
+            parts.append(lm.encode_frames(frames).float().cpu().numpy())
+        return cls(nodes, np.concatenate(parts, axis=0), device=lm.device)
+
+    def save(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez(path, nodes=self.nodes, latents=self.latents.cpu().numpy())
+
+    @classmethod
+    def load(cls, path: Path, device: torch.device, chunk_size: int = 1024) -> Reference:
+        z = np.load(path, allow_pickle=False)
+        return cls(z['nodes'], z['latents'], device=device, chunk_size=chunk_size)
 
     @torch.inference_mode()
+    def nearest_idx(self, z: torch.Tensor) -> np.ndarray:
+        """Return nearest lattice node index for each latent row (B, D) with bounded VRAM."""
+        z_f = z.float().to(self.latents.device).reshape(-1, self.latents.shape[1])
+        out = np.empty(len(z_f), dtype=np.int64)
+        for i0 in range(0, len(z_f), self.chunk_size):
+            zi = z_f[i0 : i0 + self.chunk_size]
+            d = (zi * zi).sum(dim=1, keepdim=True) + self.norms[None] - 2.0 * (zi @ self.latents.T)
+            cand = torch.topk(d, self.shortlist, dim=1, largest=False).indices.sort(dim=1).values
+            exact = (zi[:, None, :] - self.latents[cand]).pow(2).sum(dim=-1)
+            best = cand.gather(1, exact.argmin(dim=1, keepdim=True)).squeeze(1)
+            out[i0 : i0 + len(zi)] = best.cpu().numpy()
+        return out
+
     def predict_xy(self, z: torch.Tensor) -> np.ndarray:
-        return (z.float() @ self.w + self.b).cpu().numpy()
+        return self.nodes[self.nearest_idx(z)]
 
 
 def _plan_cem(cost_fn, rng: np.random.Generator) -> tuple[np.ndarray, float]:
@@ -266,7 +302,7 @@ def _plan_lewm_grid(
     return best_plan, best_cost
 
 
-def _make_cost_fn(row: int, pos: np.ndarray, goal_xy: np.ndarray, z0, z_goal, lm, probe, env):
+def _make_cost_fn(row: int, pos: np.ndarray, goal_xy: np.ndarray, z0, z_goal, lm, ref, steps_ref, env):
     use_sim = row in (2, 4, 6, 8)
     use_exact = row in (3, 4, 7, 8)
 
@@ -284,14 +320,13 @@ def _make_cost_fn(row: int, pos: np.ndarray, goal_xy: np.ndarray, z0, z_goal, lm
         flat = torch.as_tensor(blocks_norm, device=lm.device)
         z_end = lm.rollout_latents(z0, flat)
         if use_exact:
-            pred_xy = probe.predict_xy(z_end)
-            return G.exact_steps_to_goal(pred_xy, goal_xy, speed=G.SPEED)
+            return steps_ref[ref.nearest_idx(z_end)]
         return (z_end - z_goal[None]).pow(2).sum(dim=-1).cpu().numpy()
 
     return _cost_blocks
 
 
-def _run_episode(row: int, task, lm, probe, env, seed: int) -> dict:
+def _run_episode(row: int, task, lm, ref, env, seed: int) -> dict:
     start_xy = np.array([task.start_x, task.start_y], dtype=np.float32)
     goal_xy = np.array([task.goal_x, task.goal_y], dtype=np.float32)
     budget = int(2 * task.k)
@@ -308,11 +343,12 @@ def _run_episode(row: int, task, lm, probe, env, seed: int) -> dict:
     use_enum = row in (5, 6, 7, 8)
     use_sim = row in (2, 4, 6, 8)
     use_exact = row in (3, 4, 7, 8)
+    steps_ref = G.exact_steps_to_goal(ref.nodes, goal_xy, speed=G.SPEED) if (use_exact and not use_sim) else None
 
     while step_idx < budget and not solved:
         z0 = lm.encode_frames(_render_at(env, cur)[None])[0] if lm is not None else None
         rng = np.random.default_rng([seed, int(task.task_id), int(task.k), n_plans])
-        cost_fn = _make_cost_fn(row, cur, goal_xy, z0, z_goal, lm, probe, env)
+        cost_fn = _make_cost_fn(row, cur, goal_xy, z0, z_goal, lm, ref, steps_ref, env)
 
         if use_enum and use_sim:
             if use_exact:
@@ -326,7 +362,7 @@ def _run_episode(row: int, task, lm, probe, env, seed: int) -> dict:
             cem_plan, cem_cost = _plan_cem(cost_fn, rng)
             if use_exact:
                 def _leaf_cost(z_end):
-                    return G.exact_steps_to_goal(probe.predict_xy(z_end), goal_xy, speed=G.SPEED)
+                    return steps_ref[ref.nearest_idx(z_end)]
             else:
                 def _leaf_cost(z_end):
                     return (z_end - z_goal[None]).pow(2).sum(dim=-1).cpu().numpy()
@@ -362,7 +398,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--tasks', type=Path, default=Path('benchmark/tworoom/tasks/tasks.parquet'))
     parser.add_argument('--ckpt', type=Path, default=None, help='LeWM checkpoint (required for rows 1,2,3,5,6,7)')
     parser.add_argument('--dataset', type=Path, default=None, help='Training HDF5 dataset for action StandardScaler')
-    parser.add_argument('--probe', type=Path, default=None, help='Optional pre-fitted LinearProbe .npz (rows 3, 7)')
+    parser.add_argument(
+        '--ref',
+        type=Path,
+        default=None,
+        help='Optional 2px 1-NN reference .npz for rows 3 and 7 (loaded if exists, else built and saved)',
+    )
     parser.add_argument('--action-mean', type=float, nargs=2, default=None, help='Override action mean (dx dy)')
     parser.add_argument('--action-scale', type=float, nargs=2, default=None, help='Override action std (dx dy)')
     parser.add_argument('--out-dir', type=Path, required=True)
@@ -390,11 +431,16 @@ def main(argv: list[str] | None = None) -> int:
             scale=args.action_scale,
         )
         lm = LeWMEvaluator(args.ckpt, scaler=scaler, device=args.device)
-    probe = None
+    ref = None
     if args.row in (3, 7):
-        probe = LinearProbe.load(args.probe, device=lm.device) if args.probe else LinearProbe.fit_on_grid(lm, env)
+        if args.ref is not None and args.ref.exists():
+            ref = Reference.load(args.ref, device=lm.device)
+        else:
+            ref = Reference.build(lm, env)
+            if args.ref is not None:
+                ref.save(args.ref)
 
-    rows = [_run_episode(args.row, t, lm, probe, env, args.cem_seed) for t in tasks.itertuples(index=False)]
+    rows = [_run_episode(args.row, t, lm, ref, env, args.cem_seed) for t in tasks.itertuples(index=False)]
     env.close()
 
     out_row = args.out_dir / f'row{args.row}'
@@ -404,9 +450,9 @@ def main(argv: list[str] | None = None) -> int:
 
     summary = {
         'row': args.row,
-        'n_tasks': int(len(df)),
+        'n_tasks': len(df),
         'by_k': {
-            str(int(k)): {'n': int(len(g)), 'success_pct': float(100.0 * g['solved'].mean())}
+            str(int(k)): {'n': len(g), 'success_pct': float(100.0 * g['solved'].mean())}
             for k, g in df.groupby('k')
         },
     }
