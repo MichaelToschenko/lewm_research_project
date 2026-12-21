@@ -14,6 +14,8 @@ import torch
 from gymnasium import spaces
 from stable_worldmodel import spaces as swm_spaces
 
+from . import collision
+
 DEFAULT_VARIATIONS = ('agent.position', 'target.position')
 
 
@@ -35,10 +37,13 @@ class TwoRoomEnv(gym.Env):
         render_mode: str = 'rgb_array',
         render_target: bool = False,
         init_value: dict | None = None,
+        legacy_collisions: bool = False,
     ):
         assert render_mode in self.metadata['render_modes']
         self.render_mode = render_mode
         self.render_target_flag = bool(render_target)
+        # Set legacy_collisions=True to restore endpoint-only wall clamping.
+        self.legacy_collisions = bool(legacy_collisions)
 
         # Precompute coordinate grids once (H,W)
         y = torch.arange(self.IMG_SIZE, dtype=torch.float32)
@@ -78,6 +83,7 @@ class TwoRoomEnv(gym.Env):
         self.door_positions = torch.zeros(self.MAX_DOOR, dtype=torch.float32)
         self.door_sizes = torch.zeros(self.MAX_DOOR, dtype=torch.float32)
         self.wall_pos = float(self.WALL_CENTER)
+        self._collision_geom = None
 
     # ---------------- Variation Space ----------------
 
@@ -311,6 +317,7 @@ class TwoRoomEnv(gym.Env):
 
         # For policy / observation: wall position on relevant axis
         self.wall_pos = float(self.WALL_CENTER)
+        self._collision_geom = collision.geometry_from_env(self)
 
     def _get_obs(self):
         # state = agent(2) + target(2) + door_centers(MAX_DOOR*2)
@@ -475,6 +482,25 @@ class TwoRoomEnv(gym.Env):
     # ---------------- Collision ----------------
 
     def _apply_collisions(self, pos1: torch.Tensor, pos2: torch.Tensor):
+        """Resolve swept collisions along pos1 -> pos2 via collision.resolve."""
+        if self.legacy_collisions:
+            return self._apply_collisions_legacy(pos1, pos2)
+        if self._collision_geom is None:
+            self._collision_geom = collision.geometry_from_env(self)
+        x, y, kind = collision.resolve(
+            self._collision_geom,
+            float(pos1[0]),
+            float(pos1[1]),
+            float(pos2[0]),
+            float(pos2[1]),
+        )
+        if kind == collision.FAST:
+            return pos2
+        return torch.tensor([x, y], dtype=torch.float32)
+
+    def _apply_collisions_legacy(
+        self, pos1: torch.Tensor, pos2: torch.Tensor
+    ):
         """
         If attempting to cross central wall outside doors => clamp at wall edge with small pushback.
         Collision is triggered when agent radius touches the wall, not just the center.
