@@ -1,0 +1,15 @@
+{
+  "status": "final",
+  "description": "Two-Room diagnostic benchmark task list: 250 test starts x 4 horizon offsets [25, 50, 100, 200] = 1000 tasks.",
+  "rule": "Start at step 0 of a test episode with at least 200 recorded steps; goal is the frame at step k; planning budget is 2k steps.",
+  "n_starts": 250,
+  "n_tasks": 1000,
+  "offsets": [25, 50, 100, 200],
+  "splits_dir": "benchmark/tworoom/splits",
+  "dataset": "tworoom_final_s2p5.h5",
+  "dataset_seed": 2026120325,
+  "speed": 2.5,
+  "physics": "swept",
+  "success_radius_px": 16.0,
+  "sha256": "3e46be9072978026eccec5826d7c0c304242ac04fc3fa0352256f6fab865c441"
+}

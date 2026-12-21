@@ -1,0 +1,24 @@
+{
+  "status": "final",
+  "split_seed": 3072,
+  "fractions": [0.9, 0.05, 0.05],
+  "dataset": {
+    "name": "tworoom_final_s2p5.h5",
+    "episodes_in_file": 10000,
+    "rows": 1836186,
+    "seed": 2026120325,
+    "physics": "swept",
+    "speed": 2.5,
+    "sha256": "7eb0ab2ad6eb9b0b25557245ad9cb0a5b63ebc9bc07ab1295a676c905de17ee0"
+  },
+  "episodes": {
+    "train": 9000,
+    "val": 500,
+    "test": 500
+  },
+  "lists_sha256": {
+    "train_episodes.txt": "5402f02c9be2055fa2739980745a8488552e2179a9e8feaf747f305ec1e66812",
+    "val_episodes.txt": "93729ef853782b3b54bf2daea4d0c00b6597a9b023a6229f8e20b3f51116fb29",
+    "test_episodes.txt": "0b1409cb161e8ad6f4dea58e674f9dd2548f82270c2100da279b04f5b7e266f6"
+  }
+}
