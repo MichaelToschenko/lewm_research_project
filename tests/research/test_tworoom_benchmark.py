@@ -10,9 +10,11 @@ import gymnasium as gym
 import numpy as np
 import pandas as pd
 import pytest
+import torch
 
 from scripts.research import run as run_cli
-from scripts.research.tworoom import analyze, geometry as G
+from scripts.research.tworoom import analyze, eval as tw_eval, geometry as G
+from scripts.train.lewm import load_episode_splits
 from stable_worldmodel.envs.two_room import collision as CL
 
 
@@ -116,3 +118,77 @@ def test_unified_runner_manifest_and_exit_code(tmp_path: Path):
         sys.executable, '-c', 'import sys; sys.exit(7)',
     ])
     assert rc_fail == 7
+
+    # _sync_lab must be a no-op when lab_dir points to REPO_ROOT itself.
+    run_cli._sync_lab(run_cli.REPO_ROOT, run_cli.REPO_ROOT / 'runs' / 'x', 'x', push=False)
+
+
+def test_load_episode_splits_list_of_tuples_and_shuffle(tmp_path: Path):
+    (tmp_path / 'train_episodes.txt').write_text('0\n1\n')
+    (tmp_path / 'val_episodes.txt').write_text('2\n3\n')
+
+    class _DummyDataset:
+        def __init__(self):
+            # Matches stable_worldmodel Dataset.clip_indices: list of (ep_idx, start) tuples.
+            self.clip_indices = [(ep, t) for ep in range(4) for t in range(10)]
+
+        def __len__(self):
+            return len(self.clip_indices)
+
+    ds = _DummyDataset()
+    gen = torch.Generator().manual_seed(0)
+    train_sub, val_sub = load_episode_splits(str(tmp_path), ds, generator=gen)
+    assert len(train_sub.indices) == 20
+    assert len(val_sub.indices) == 20
+    assert set(train_sub.indices).isdisjoint(set(val_sub.indices))
+    assert val_sub.indices != sorted(val_sub.indices)
+
+    # Overlapping splits must raise.
+    (tmp_path / 'val_episodes.txt').write_text('1\n2\n')
+    with pytest.raises(ValueError, match='overlap'):
+        load_episode_splits(str(tmp_path), ds)
+
+
+def test_eval_scaler_linear_probe_and_streaming_grid():
+    scaler = tw_eval.ActionScaler(mean=np.array([0.2, -0.2]), scale=np.array([0.5, 0.5]))
+    plans = np.zeros((2, 5, 2), dtype=np.float32)
+    norm = scaler.env_to_norm(plans)
+    assert norm.shape == (2, 10)
+    assert np.allclose(norm[:, 0::2], -0.4)
+    assert np.allclose(norm[:, 1::2], 0.4)
+
+    class _MockModel:
+        def action_encoder(self, a):
+            # Collapse 10-d block into a 2-d mean displacement vector.
+            return a.reshape(a.size(0), 1, 5, 2).mean(dim=2)
+
+        def predict(self, z, act_emb):
+            return z + act_emb
+
+    class _MockLM:
+        def __init__(self):
+            self.device = torch.device('cpu')
+            self.model = _MockModel()
+            self.scaler = tw_eval.ActionScaler()
+
+    lm = _MockLM()
+    z0 = torch.tensor([0.0, 0.0])
+    target = torch.tensor([2.0, -2.0])
+    # Depth 2 has 17^2 = 289 leaves; chunk_size=50 forces multiple streaming chunks.
+    plan, cost = tw_eval._plan_lewm_grid(
+        lm,
+        z0,
+        lambda z: (z - target[None]).pow(2).sum(dim=-1).numpy(),
+        cem_plan=np.zeros((10, 2), dtype=np.float32),
+        cem_cost=1e9,
+        chunk_size=50,
+        n_blocks=2,
+    )
+    assert plan.shape == (10, 2)
+    assert np.isclose(cost, 0.0, atol=1e-6)
+    assert np.allclose(plan, np.tile([1.0, -1.0], (10, 1)))
+
+    # LinearProbe recovers an exact affine map from latents to 2D coordinates.
+    probe = tw_eval.LinearProbe(coef=np.eye(2), intercept=np.array([10.0, 20.0]), device=torch.device('cpu'))
+    xy = probe.predict_xy(torch.tensor([[1.0, 2.0], [3.0, 4.0]]))
+    assert np.allclose(xy, [[11.0, 22.0], [13.0, 24.0]])

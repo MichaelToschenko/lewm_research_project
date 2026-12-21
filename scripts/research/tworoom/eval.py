@@ -60,53 +60,109 @@ def _render_at(env, xy: np.ndarray) -> np.ndarray:
     return env.render()
 
 
+class ActionScaler:
+    """StandardScaler parameters mapping env actions [-1, 1] to model normalized space."""
+
+    def __init__(self, mean: np.ndarray | None = None, scale: np.ndarray | None = None):
+        self.mean = np.zeros(2, dtype=np.float32) if mean is None else np.asarray(mean, dtype=np.float32)
+        self.scale = np.ones(2, dtype=np.float32) if scale is None else np.asarray(scale, dtype=np.float32)
+
+    @classmethod
+    def from_sources(
+        cls,
+        dataset_path: Path | None = None,
+        ckpt_path: Path | None = None,
+        mean: list[float] | None = None,
+        scale: list[float] | None = None,
+    ) -> ActionScaler:
+        if mean is not None and scale is not None:
+            return cls(np.asarray(mean, dtype=np.float32), np.asarray(scale, dtype=np.float32))
+        if dataset_path is not None:
+            import h5py
+
+            with h5py.File(dataset_path, 'r') as f:
+                act = np.asarray(f['action'][:], dtype=np.float64).reshape(-1, 2)
+            return cls(act.mean(axis=0), act.std(axis=0))
+        if ckpt_path is not None:
+            stats_path = ckpt_path.parent / 'action_stats.json'
+            if stats_path.exists():
+                d = json.loads(stats_path.read_text())
+                return cls(d['mean'], d['scale'])
+        return cls()
+
+    def env_to_norm(self, plans_env: np.ndarray) -> np.ndarray:
+        """Convert env action plans (..., 5, 2) or (..., 25, 2) to normalized (..., 5, 10)."""
+        arr = np.asarray(plans_env, dtype=np.float32)
+        norm = (arr - self.mean) / self.scale
+        return norm.reshape(*arr.shape[:-2], -1)
+
+
 class LeWMEvaluator:
     """Thin wrapper around a trained LeWM checkpoint for Two-Room planning."""
 
-    def __init__(self, ckpt_path: Path, device: str = 'cuda'):
+    def __init__(
+        self,
+        ckpt_path: Path,
+        scaler: ActionScaler | None = None,
+        device: str = 'cuda',
+        encode_batch: int = 128,
+    ):
         self.device = torch.device(device if torch.cuda.is_available() else 'cpu')
         self.model = load_pretrained(str(ckpt_path)).to(self.device).eval()
+        self.scaler = scaler or ActionScaler()
+        self.encode_batch = int(encode_batch)
         self.img_tf = _make_img_transform(224)
 
     @torch.inference_mode()
     def encode_frames(self, frames: np.ndarray) -> torch.Tensor:
-        """Encode (B, H, W, 3) uint8 frames into (B, D) latents."""
-        x = torch.as_tensor(frames, device=self.device).permute(0, 3, 1, 2)
-        x = self.img_tf(x).unsqueeze(1)  # (B, 1, 3, 224, 224)
-        dummy_act = torch.zeros((x.size(0), 1, FRAMESKIP * 2), device=self.device)
-        out = self.model.encode({'pixels': x, 'action': dummy_act})
-        return out['emb'][:, 0]
+        """Encode (B, H, W, 3) uint8 frames into (B, D) latents in bounded batches."""
+        out_parts = []
+        for i0 in range(0, len(frames), self.encode_batch):
+            chunk = frames[i0 : i0 + self.encode_batch]
+            x = torch.as_tensor(chunk, device=self.device).permute(0, 3, 1, 2)
+            x = self.img_tf(x).unsqueeze(1)  # (b, 1, 3, 224, 224)
+            out = self.model.encode({'pixels': x})
+            out_parts.append(out['emb'][:, 0])
+        return torch.cat(out_parts, dim=0)
 
     @torch.inference_mode()
-    def rollout_latents(self, z0: torch.Tensor, blocks: torch.Tensor) -> torch.Tensor:
+    def rollout_latents(self, z0: torch.Tensor, blocks_norm: torch.Tensor) -> torch.Tensor:
         """Roll out (B, 5, 10) normalized action blocks from z0 (D,), returning end latents (B, D)."""
-        b = blocks.size(0)
+        b = blocks_norm.size(0)
         z = z0.view(1, 1, -1).expand(b, 1, -1)
-        for t in range(blocks.size(1)):
-            act_emb = self.model.action_encoder(blocks[:, t : t + 1])
+        for t in range(blocks_norm.size(1)):
+            act_emb = self.model.action_encoder(blocks_norm[:, t : t + 1])
             z = self.model.predict(z, act_emb)
         return z[:, 0]
 
 
-class PositionProbe:
-    """2px grid kNN readout mapping predicted latents back to 2D agent coordinates."""
+class LinearProbe:
+    """Linear readout mapping predicted latents z (N, D) to 2D agent coordinates (N, 2)."""
 
-    def __init__(self, lm: LeWMEvaluator, env, grid_step: float = 4.0):
+    def __init__(self, coef: np.ndarray, intercept: np.ndarray, device: torch.device):
+        self.w = torch.as_tensor(np.asarray(coef, dtype=np.float32).T, device=device)  # (D, 2)
+        self.b = torch.as_tensor(np.asarray(intercept, dtype=np.float32), device=device)  # (2,)
+
+    @classmethod
+    def load(cls, path: Path, device: torch.device) -> LinearProbe:
+        z = np.load(path, allow_pickle=False)
+        return cls(z['coef'], z['intercept'], device=device)
+
+    @classmethod
+    def fit_on_grid(cls, lm: LeWMEvaluator, env, grid_step: float = 4.0) -> LinearProbe:
         xs = np.arange(G.GEOM.lo, G.GEOM.hi + 0.5 * grid_step, grid_step)
         xx, yy = np.meshgrid(xs, xs, indexing='ij')
         pts = np.c_[xx.ravel(), yy.ravel()]
-        self.nodes = pts[G.is_free(pts)]
-        latents = []
-        for i in range(0, len(self.nodes), 64):
-            frames = np.stack([_render_at(env, p) for p in self.nodes[i : i + 64]], axis=0)
-            latents.append(lm.encode_frames(frames).cpu())
-        self.latents = torch.cat(latents, dim=0).to(lm.device)
+        nodes = pts[G.is_free(pts)].astype(np.float64)
+        frames = np.stack([_render_at(env, p) for p in nodes], axis=0)
+        latents = lm.encode_frames(frames).float().cpu().numpy().astype(np.float64)
+        design = np.hstack([latents, np.ones((len(latents), 1), dtype=np.float64)])
+        sol, *_ = np.linalg.lstsq(design, nodes, rcond=None)
+        return cls(sol[:-1].T, sol[-1], device=lm.device)
 
     @torch.inference_mode()
     def predict_xy(self, z: torch.Tensor) -> np.ndarray:
-        dists = torch.cdist(z.float(), self.latents.float())
-        idx = torch.argmin(dists, dim=1).cpu().numpy()
-        return self.nodes[idx]
+        return (z.float() @ self.w + self.b).cpu().numpy()
 
 
 def _plan_cem(cost_fn, rng: np.random.Generator) -> tuple[np.ndarray, float]:
@@ -159,42 +215,53 @@ def _plan_lewm_grid(
     cem_plan: np.ndarray,
     cem_cost: float,
     chunk_size: int = 8192,
+    n_blocks: int = N_BLOCKS,
 ) -> tuple[np.ndarray, float]:
-    """Enumerate 17^5 directional 5-step blocks through LeWM with CEM fallback."""
+    """Enumerate 17^n_blocks directional 5-step blocks through LeWM with streaming final layer."""
     blocks_env = _direction_blocks()  # (17, 5, 2)
     k = len(blocks_env)
-    act_flat = torch.as_tensor(
-        blocks_env.reshape(k, FRAMESKIP * 2), device=lm.device
-    )
+    blocks_norm = lm.scaler.env_to_norm(blocks_env)  # (17, 10)
+    act_flat = torch.as_tensor(blocks_norm, device=lm.device)
     act_emb = lm.model.action_encoder(act_flat[:, None])  # (17, 1, D)
 
     best_cost = float(cem_cost)
     best_plan = cem_plan
+    step_parents = max(1, chunk_size // k)
 
     with torch.inference_mode():
-        # Breadth-first expansion across 5 blocks; keep top beam on CPU/GPU memory bounds.
         z_cur = z0.view(1, 1, -1)
         idx_cur = np.zeros((1, 0), dtype=np.int16)
-        for depth in range(N_BLOCKS):
+        for depth in range(n_blocks):
             n_cur = z_cur.size(0)
-            z_next_parts = []
-            for i0 in range(0, n_cur, max(1, chunk_size // k)):
-                zb = z_cur[i0 : i0 + max(1, chunk_size // k)]
+            is_last = depth == n_blocks - 1
+            z_next_parts = [] if not is_last else None
+
+            for i0 in range(0, n_cur, step_parents):
+                zb = z_cur[i0 : i0 + step_parents]
                 m = zb.size(0)
                 z_rep = zb[:, None].expand(m, k, 1, -1).reshape(m * k, 1, -1)
                 a_rep = act_emb[None].expand(m, k, 1, -1).reshape(m * k, 1, -1)
-                z_next_parts.append(lm.model.predict(z_rep, a_rep))
-            z_cur = torch.cat(z_next_parts, dim=0)
-            idx_cur = np.hstack([
-                np.repeat(idx_cur, k, axis=0),
-                np.tile(np.arange(k, dtype=np.int16), n_cur)[:, None],
-            ])
-            if depth == N_BLOCKS - 1:
-                costs = cost_latent_fn(z_cur[:, 0])
-                j = int(np.argmin(costs))
-                if float(costs[j]) < best_cost:
-                    best_cost = float(costs[j])
-                    best_plan = blocks_env[idx_cur[j]].reshape(PLAN_STEPS, 2)
+                z_next = lm.model.predict(z_rep, a_rep)
+
+                if is_last:
+                    # Stream final-depth leaves to avoid materializing 17^5 latents in VRAM.
+                    costs = cost_latent_fn(z_next[:, 0])
+                    j = int(np.argmin(costs))
+                    c = float(costs[j])
+                    if c < best_cost:
+                        best_cost = c
+                        parent_seq = idx_cur[i0 + j // k]
+                        seq = np.append(parent_seq, j % k)
+                        best_plan = blocks_env[seq].reshape(n_blocks * FRAMESKIP, 2)
+                else:
+                    z_next_parts.append(z_next)
+
+            if not is_last:
+                z_cur = torch.cat(z_next_parts, dim=0)
+                idx_cur = np.hstack([
+                    np.repeat(idx_cur, k, axis=0),
+                    np.tile(np.arange(k, dtype=np.int16), n_cur)[:, None],
+                ])
 
     return best_plan, best_cost
 
@@ -213,7 +280,8 @@ def _make_cost_fn(row: int, pos: np.ndarray, goal_xy: np.ndarray, z0, z_goal, lm
             z_end = lm.encode_frames(frames)
             return (z_end - z_goal[None]).pow(2).sum(dim=-1).cpu().numpy()
 
-        flat = torch.as_tensor(plans.reshape(len(plans), N_BLOCKS, FRAMESKIP * 2), device=lm.device)
+        blocks_norm = lm.scaler.env_to_norm(plans.reshape(len(plans), N_BLOCKS, FRAMESKIP, 2))
+        flat = torch.as_tensor(blocks_norm, device=lm.device)
         z_end = lm.rollout_latents(z0, flat)
         if use_exact:
             pred_xy = probe.predict_xy(z_end)
@@ -293,6 +361,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--row', type=int, choices=range(1, 9), required=True)
     parser.add_argument('--tasks', type=Path, default=Path('benchmark/tworoom/tasks/tasks.parquet'))
     parser.add_argument('--ckpt', type=Path, default=None, help='LeWM checkpoint (required for rows 1,2,3,5,6,7)')
+    parser.add_argument('--dataset', type=Path, default=None, help='Training HDF5 dataset for action StandardScaler')
+    parser.add_argument('--probe', type=Path, default=None, help='Optional pre-fitted LinearProbe .npz (rows 3, 7)')
+    parser.add_argument('--action-mean', type=float, nargs=2, default=None, help='Override action mean (dx dy)')
+    parser.add_argument('--action-scale', type=float, nargs=2, default=None, help='Override action std (dx dy)')
     parser.add_argument('--out-dir', type=Path, required=True)
     parser.add_argument('--cem-seed', type=int, default=0)
     parser.add_argument('--max-tasks', type=int, default=None, help='Optional limit for smoke runs')
@@ -309,8 +381,18 @@ def main(argv: list[str] | None = None) -> int:
 
     env = gym.make('swm/TwoRoom-v1', render_mode='rgb_array')
     env.reset(seed=0)
-    lm = LeWMEvaluator(args.ckpt, device=args.device) if needs_model else None
-    probe = PositionProbe(lm, env) if args.row in (3, 7) else None
+    lm = None
+    if needs_model:
+        scaler = ActionScaler.from_sources(
+            dataset_path=args.dataset,
+            ckpt_path=args.ckpt,
+            mean=args.action_mean,
+            scale=args.action_scale,
+        )
+        lm = LeWMEvaluator(args.ckpt, scaler=scaler, device=args.device)
+    probe = None
+    if args.row in (3, 7):
+        probe = LinearProbe.load(args.probe, device=lm.device) if args.probe else LinearProbe.fit_on_grid(lm, env)
 
     rows = [_run_episode(args.row, t, lm, probe, env, args.cem_seed) for t in tasks.itertuples(index=False)]
     env.close()

@@ -56,7 +56,7 @@ def _resolve_lab_dir(explicit: str | None) -> Path:
 
 
 def _sync_lab(lab_dir: Path, run_dir: Path, run_id: str, push: bool) -> None:
-    if not (lab_dir / '.git').exists():
+    if lab_dir.resolve() == REPO_ROOT.resolve() or not (lab_dir / '.git').exists():
         return
     rel = str(run_dir.relative_to(lab_dir))
     rc, _ = _git(['add', rel], lab_dir)

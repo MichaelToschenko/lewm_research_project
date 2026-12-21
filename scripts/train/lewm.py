@@ -33,19 +33,25 @@ def get_img_preprocessor(img_size: int = 224):
     )
 
 
-def load_episode_splits(splits_dir: str, dataset):
+def load_episode_splits(splits_dir: str, dataset, generator=None):
     """Build disjoint train/val subsets from episode ID lists."""
     base = Path(splits_dir)
     train_eps = set(np.loadtxt(base / 'train_episodes.txt', dtype=np.int64, ndmin=1).tolist())
     val_eps = set(np.loadtxt(base / 'val_episodes.txt', dtype=np.int64, ndmin=1).tolist())
     if train_eps & val_eps:
         raise ValueError('Train and validation episode splits overlap.')
-    ep_ids = np.asarray(dataset.clip_indices[:, 0], dtype=np.int64)
-    train_idx = np.flatnonzero(np.isin(ep_ids, list(train_eps))).tolist()
-    val_idx = np.flatnonzero(np.isin(ep_ids, list(val_eps))).tolist()
+    ep_ids = np.array([ep for ep, _ in dataset.clip_indices], dtype=np.int64)
+    train_idx = np.flatnonzero(np.isin(ep_ids, list(train_eps)))
+    val_idx = np.flatnonzero(np.isin(ep_ids, list(val_eps)))
+    if len(train_idx) == 0 or len(val_idx) == 0:
+        raise ValueError(f'Empty split in {splits_dir}: train={len(train_idx)}, val={len(val_idx)}')
+    # Shuffle val indices so SIGReg sees diverse episodes per batch (val loader uses shuffle=False).
+    if generator is not None:
+        perm = torch.randperm(len(val_idx), generator=generator).numpy()
+        val_idx = val_idx[perm]
     return (
-        torch.utils.data.Subset(dataset, train_idx),
-        torch.utils.data.Subset(dataset, val_idx),
+        torch.utils.data.Subset(dataset, train_idx.tolist()),
+        torch.utils.data.Subset(dataset, val_idx.tolist()),
     )
 
 
@@ -184,7 +190,9 @@ def run(cfg):
 
     rnd_gen = torch.Generator().manual_seed(cfg.seed)
     if cfg.get('splits_dir'):
-        train_set, val_set = load_episode_splits(cfg.splits_dir, dataset)
+        train_set, val_set = load_episode_splits(
+            cfg.splits_dir, dataset, generator=rnd_gen
+        )
     else:
         train_set, val_set = spt.data.random_split(
             dataset,
