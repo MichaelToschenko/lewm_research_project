@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -108,7 +109,9 @@ class LeWMEvaluator:
         device: str = 'cuda',
         encode_batch: int = 128,
     ):
-        self.device = torch.device(device if torch.cuda.is_available() else 'cpu')
+        resolved_device = 'cpu' if (device.startswith('cuda') and not torch.cuda.is_available()) else device
+        self.device = torch.device(resolved_device)
+        self.ckpt_path = Path(ckpt_path).resolve()
         self.model = load_pretrained(str(ckpt_path)).to(self.device).eval()
         self.scaler = scaler or ActionScaler()
         self.encode_batch = int(encode_batch)
@@ -147,14 +150,19 @@ class Reference:
         device: torch.device,
         chunk_size: int = 1024,
         shortlist: int = 16,
+        ckpt: str | None = None,
     ):
         self.nodes = np.asarray(nodes, dtype=np.float64)
         if len(self.nodes) == 0:
             raise ValueError('Reference lattice cannot be empty')
-        self.latents = torch.as_tensor(np.asarray(latents, dtype=np.float32), device=device)
+        lat = np.asarray(latents, dtype=np.float32)
+        if len(lat) != len(self.nodes):
+            raise ValueError(f'Reference length mismatch: {len(self.nodes)} nodes vs {len(lat)} latents')
+        self.latents = torch.as_tensor(lat, device=device)
         self.norms = (self.latents * self.latents).sum(dim=1)
         self.chunk_size = int(chunk_size)
         self.shortlist = min(int(shortlist), len(self.nodes))
+        self.ckpt = ckpt
 
     @classmethod
     def build(
@@ -164,7 +172,7 @@ class Reference:
         grid_step: float = 2.0,
         render_chunk: int = 1024,
     ) -> Reference:
-        xs = np.arange(G.GEOM.lo, G.GEOM.hi + 0.5 * grid_step, grid_step)
+        xs = np.arange(G.GEOM.lo, G.GEOM.hi + 1e-9, grid_step)
         xx, yy = np.meshgrid(xs, xs, indexing='ij')
         pts = np.c_[xx.ravel(), yy.ravel()]
         nodes = pts[G.is_free(pts)].astype(np.float64)
@@ -172,16 +180,36 @@ class Reference:
         for i0 in range(0, len(nodes), render_chunk):
             frames = np.stack([_render_at(env, p) for p in nodes[i0 : i0 + render_chunk]], axis=0)
             parts.append(lm.encode_frames(frames).float().cpu().numpy())
-        return cls(nodes, np.concatenate(parts, axis=0), device=lm.device)
+        ckpt = str(lm.ckpt_path) if getattr(lm, 'ckpt_path', None) is not None else None
+        return cls(nodes, np.concatenate(parts, axis=0), device=lm.device, ckpt=ckpt)
 
     def save(self, path: Path) -> None:
+        path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        np.savez(path, nodes=self.nodes, latents=self.latents.cpu().numpy())
+        tmp = path.with_name(path.stem + '.tmp.npz')
+        payload = {'nodes': self.nodes, 'latents': self.latents.cpu().numpy()}
+        if self.ckpt is not None:
+            payload['ckpt'] = np.array(self.ckpt)
+        np.savez(tmp, **payload)
+        os.replace(tmp, path)
 
     @classmethod
-    def load(cls, path: Path, device: torch.device, chunk_size: int = 1024) -> Reference:
+    def load(
+        cls,
+        path: Path,
+        device: torch.device,
+        chunk_size: int = 1024,
+        expect_ckpt: Path | None = None,
+    ) -> Reference:
         z = np.load(path, allow_pickle=False)
-        return cls(z['nodes'], z['latents'], device=device, chunk_size=chunk_size)
+        saved_ckpt = str(z['ckpt']) if 'ckpt' in z.files else None
+        if (
+            expect_ckpt is not None
+            and saved_ckpt is not None
+            and Path(saved_ckpt).resolve() != Path(expect_ckpt).resolve()
+        ):
+            raise ValueError(f'Reference {path} was built for {saved_ckpt}, expected {expect_ckpt}')
+        return cls(z['nodes'], z['latents'], device=device, chunk_size=chunk_size, ckpt=saved_ckpt)
 
     @torch.inference_mode()
     def nearest_idx(self, z: torch.Tensor) -> np.ndarray:
@@ -224,8 +252,8 @@ def _plan_cem(cost_fn, rng: np.random.Generator) -> tuple[np.ndarray, float]:
 
 
 def _plan_sim_grid(pos: np.ndarray, cost_xy_fn) -> tuple[np.ndarray, float]:
-    """Enumerate reachable 25-step endpoints on a 2px grid and greedily descend."""
-    xs = np.arange(G.GEOM.lo, G.GEOM.hi + 1.0, 2.0)
+    """Enumerate reachable 25-step endpoints on a 2px grid and follow shortest-path waypoints."""
+    xs = np.arange(G.GEOM.lo, G.GEOM.hi + 1e-9, 2.0)
     xx, yy = np.meshgrid(xs, xs, indexing='ij')
     pts = np.c_[xx.ravel(), yy.ravel()]
     pts = pts[G.is_free(pts)]
@@ -234,10 +262,14 @@ def _plan_sim_grid(pos: np.ndarray, cost_xy_fn) -> tuple[np.ndarray, float]:
     costs = cost_xy_fn(cand)
     target = cand[int(np.argmin(costs))]
 
+    waypoints = G.shortest_path_waypoints(pos, target)
+    wp_idx = 0
     cur = pos.astype(np.float32).copy()
     actions = np.zeros((PLAN_STEPS, 2), dtype=np.float32)
     for t in range(PLAN_STEPS):
-        delta = (target - cur) / G.SPEED
+        while wp_idx + 1 < len(waypoints) and float(np.max(np.abs(waypoints[wp_idx] - cur))) < 0.5:
+            wp_idx += 1
+        delta = (waypoints[wp_idx] - cur) / G.SPEED
         act = np.clip(delta, -1.0, 1.0).astype(np.float32)
         actions[t] = act
         cur = G.step_sim(cur[None], act[None], speed=G.SPEED)[0]
@@ -434,7 +466,7 @@ def main(argv: list[str] | None = None) -> int:
     ref = None
     if args.row in (3, 7):
         if args.ref is not None and args.ref.exists():
-            ref = Reference.load(args.ref, device=lm.device)
+            ref = Reference.load(args.ref, device=lm.device, expect_ckpt=args.ckpt)
         else:
             ref = Reference.build(lm, env)
             if args.ref is not None:

@@ -70,10 +70,28 @@ def test_geometry_projection_and_exact_steps():
     steps_zero = G.exact_steps_to_goal(np.array([[40.0, 150.0]]), np.array([40.0, 150.0]), speed=2.5)
     assert np.isclose(steps_zero[0], 0.0, atol=1e-6)
 
-    # Cross-room path at y=180 must detour through the doorway (y in [41, 57]).
+    # Cross-room path at y=180 must be finite and detour through the doorway (y in [41, 57]).
+    verts, _, _ = G._visibility_graph()
+    assert np.all(G.is_free(verts))
     steps_cross = G.exact_steps_to_goal(np.array([[60.0, 180.0]]), np.array([160.0, 180.0]), speed=2.5)
     straight_linf_steps = 100.0 / 2.5
-    assert steps_cross[0] > straight_linf_steps + 40.0
+    assert np.isfinite(steps_cross[0])
+    assert straight_linf_steps + 40.0 < steps_cross[0] < 160.0
+
+    # Oracle grid planner solves a cross-room task by following shortest-path waypoints through the doorway.
+    cur = np.array([95.0, 90.0], dtype=np.float32)
+    goal = np.array([150.0, 90.0], dtype=np.float32)
+    solved = False
+    for _ in range(4):
+        plan, _ = tw_eval._plan_sim_grid(cur, lambda pts: G.exact_steps_to_goal(pts, goal))
+        for act in plan:
+            cur = G.step_sim(cur[None], act[None])[0]
+            if float(np.linalg.norm(cur - goal)) < G.SUCCESS_R:
+                solved = True
+                break
+        if solved:
+            break
+    assert solved
 
 
 def test_analyze_shapley_additivity_and_ci(tmp_path: Path):
@@ -211,13 +229,17 @@ def test_eval_scaler_reference_1nn_and_streaming_grid(tmp_path: Path):
     assert np.isclose(cost, 0.0, atol=1e-6)
     assert np.allclose(plan, np.tile([1.0, -1.0], (10, 1)))
 
-    # Reference 1-NN reader: chunked lookup, tie-breaking (lowest index), save/load round-trip, empty batch.
+    # Reference 1-NN reader: chunked lookup, tie-breaking (lowest index), save/load + ckpt check, empty batch.
     nodes = np.array([[20.0, 20.0], [40.0, 60.0], [160.0, 180.0]], dtype=np.float64)
     latents = np.array([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [10.0, 10.0, 10.0]], dtype=np.float32)
-    ref = tw_eval.Reference(nodes, latents, device=torch.device('cpu'), chunk_size=2, shortlist=2)
+    ckpt_a = tmp_path / 's0' / 'weights.pt'
+    ckpt_b = tmp_path / 's1' / 'weights.pt'
+    ref = tw_eval.Reference(nodes, latents, device=torch.device('cpu'), chunk_size=2, shortlist=2, ckpt=str(ckpt_a))
     ref_path = tmp_path / 'ref.npz'
     ref.save(ref_path)
-    loaded = tw_eval.Reference.load(ref_path, device=torch.device('cpu'), chunk_size=2)
+    loaded = tw_eval.Reference.load(ref_path, device=torch.device('cpu'), chunk_size=2, expect_ckpt=ckpt_a)
+    with pytest.raises(ValueError, match='was built for'):
+        tw_eval.Reference.load(ref_path, device=torch.device('cpu'), chunk_size=2, expect_ckpt=ckpt_b)
 
     queries = torch.tensor([[0.1, 0.0, 0.0], [1.0, 0.0, 0.0], [9.5, 10.2, 10.1]], dtype=torch.float32)
     # [1.0, 0, 0] is equidistant from node 0 and node 1 -> lowest index (0) wins.
@@ -227,3 +249,5 @@ def test_eval_scaler_reference_1nn_and_streaming_grid(tmp_path: Path):
 
     with pytest.raises(ValueError, match='empty'):
         tw_eval.Reference(np.empty((0, 2)), np.empty((0, 3)), device=torch.device('cpu'))
+    with pytest.raises(ValueError, match='mismatch'):
+        tw_eval.Reference(nodes[:2], latents, device=torch.device('cpu'))

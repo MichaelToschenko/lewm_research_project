@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 
 import numpy as np
+
 from stable_worldmodel.envs.two_room import collision as CL
 
 IMG = 224
@@ -37,12 +38,12 @@ _ROUND_CORNERS = np.array(
     dtype=np.float64,
 )
 _CORNER_ARCS = (
-    (math.pi, 1.5 * math.pi),
-    (1.5 * math.pi, 2.0 * math.pi),
     (0.5 * math.pi, math.pi),
     (0.0, 0.5 * math.pi),
+    (math.pi, 1.5 * math.pi),
+    (1.5 * math.pi, 2.0 * math.pi),
 )
-_VIS_GRAPH_CACHE: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+_VIS_GRAPH_CACHE: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
 
 
 def step_sim(pos: np.ndarray, act: np.ndarray, speed: float = SPEED) -> np.ndarray:
@@ -94,7 +95,7 @@ def project_free(xy: np.ndarray) -> np.ndarray:
 def _circumscribed_vertices(k_arc: int = 32) -> np.ndarray:
     """Build circumscribed polygon vertices around the four rounded doorway corners."""
     alpha = (0.5 * math.pi) / k_arc
-    r_out = RADIUS / math.cos(0.5 * alpha)
+    r_out = RADIUS / math.cos(0.5 * alpha) + 1e-3
     verts = []
     for (cx, cy), (a0, a1) in zip(_ROUND_CORNERS, _CORNER_ARCS):
         angles = np.linspace(a0 + 0.5 * alpha, a1 - 0.5 * alpha, k_arc)
@@ -103,8 +104,8 @@ def _circumscribed_vertices(k_arc: int = 32) -> np.ndarray:
     return np.concatenate(verts, axis=0)
 
 
-def _visibility_graph(k_arc: int = 32) -> tuple[np.ndarray, np.ndarray]:
-    """Precompute all-pairs L_inf shortest paths between rounded corner vertices."""
+def _visibility_graph(k_arc: int = 32) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Precompute all-pairs L_inf shortest paths and next-hops between rounded corner vertices."""
     if k_arc in _VIS_GRAPH_CACHE:
         return _VIS_GRAPH_CACHE[k_arc]
     verts = _circumscribed_vertices(k_arc)
@@ -115,10 +116,41 @@ def _visibility_graph(k_arc: int = 32) -> tuple[np.ndarray, np.ndarray]:
     linf = np.maximum(np.abs(a[..., 0] - b[..., 0]), np.abs(a[..., 1] - b[..., 1]))
     dist = np.where(vis, linf, np.inf)
     np.fill_diagonal(dist, 0.0)
+    nxt = np.where(vis, np.broadcast_to(np.arange(m, dtype=np.int32)[None, :], (m, m)), -1)
+    np.fill_diagonal(nxt, np.arange(m, dtype=np.int32))
     for k in range(m):
-        dist = np.minimum(dist, dist[:, k : k + 1] + dist[k : k + 1, :])
-    _VIS_GRAPH_CACHE[k_arc] = (verts, dist)
-    return verts, dist
+        cand = dist[:, k : k + 1] + dist[k : k + 1, :]
+        better = cand < dist
+        dist = np.where(better, cand, dist)
+        nxt = np.where(better, nxt[:, k : k + 1], nxt)
+    _VIS_GRAPH_CACHE[k_arc] = (verts, dist, nxt)
+    return verts, dist, nxt
+
+
+def shortest_path_waypoints(start_xy: np.ndarray, goal_xy: np.ndarray, k_arc: int = 32) -> np.ndarray:
+    """Return L_inf shortest-path waypoints (M, 2) from start_xy to goal_xy."""
+    start = project_free(np.asarray(start_xy, dtype=np.float64).reshape(2))
+    goal = project_free(np.asarray(goal_xy, dtype=np.float64).reshape(2))
+    if bool(CL.segment_free(GEOM, start[None], goal[None])[0]):
+        return goal[None]
+
+    verts, vdist, nxt = _visibility_graph(k_arc)
+    s_vis = CL.segment_free(GEOM, np.broadcast_to(start, verts.shape), verts)
+    g_vis = CL.segment_free(GEOM, verts, np.broadcast_to(goal, verts.shape))
+    s_linf = np.where(s_vis, np.maximum(np.abs(verts[:, 0] - start[0]), np.abs(verts[:, 1] - start[1])), np.inf)
+    g_linf = np.where(g_vis, np.maximum(np.abs(verts[:, 0] - goal[0]), np.abs(verts[:, 1] - goal[1])), np.inf)
+    total = s_linf[:, None] + vdist + g_linf[None, :]
+    u, v = np.unravel_index(int(np.argmin(total)), total.shape)
+    if not np.isfinite(total[u, v]):
+        return goal[None]
+
+    path = [verts[u]]
+    cur = int(u)
+    while cur != int(v) and cur >= 0:
+        cur = int(nxt[cur, v])
+        path.append(verts[cur])
+    path.append(goal)
+    return np.asarray(path, dtype=np.float64)
 
 
 def exact_steps_to_goal(
@@ -138,7 +170,7 @@ def exact_steps_to_goal(
 
     need = np.flatnonzero(~direct_ok)
     if len(need):
-        verts, vdist = _visibility_graph(k_arc)
+        verts, vdist, _ = _visibility_graph(k_arc)
         g_vis = CL.segment_free(GEOM, verts, np.broadcast_to(goal, verts.shape))
         g_linf = np.maximum(np.abs(verts[:, 0] - goal[0]), np.abs(verts[:, 1] - goal[1]))
         to_goal = np.min(vdist + np.where(g_vis, g_linf, np.inf)[None, :], axis=1)
