@@ -55,16 +55,32 @@ CONDITIONAL = {
 }
 
 T975 = {
-    1: 12.7062, 2: 4.3027, 3: 3.1824, 4: 2.7764, 5: 2.5706,
-    6: 2.4469, 7: 2.3646, 8: 2.3060, 9: 2.2622, 10: 2.2281,
-    11: 2.2010, 12: 2.1788, 13: 2.1604, 14: 2.1448, 15: 2.1314,
+    1: 12.7062,
+    2: 4.3027,
+    3: 3.1824,
+    4: 2.7764,
+    5: 2.5706,
+    6: 2.4469,
+    7: 2.3646,
+    8: 2.3060,
+    9: 2.2622,
+    10: 2.2281,
+    11: 2.2010,
+    12: 2.1788,
+    13: 2.1604,
+    14: 2.1448,
+    15: 2.1314,
 }
 
 
 def student_ci(vals: list[float | None]) -> dict:
     """Compute mean and 95% Student-t CI half-width across seeds."""
     arr = np.asarray(
-        [x for x in vals if x is not None and not (isinstance(x, float) and math.isnan(x))],
+        [
+            x
+            for x in vals
+            if x is not None and not (isinstance(x, float) and math.isnan(x))
+        ],
         dtype=np.float64,
     )
     n = len(arr)
@@ -75,13 +91,20 @@ def student_ci(vals: list[float | None]) -> dict:
         return {'mean': mean, 'half': None, 'n': 1, 'sd': None}
     sd = float(arr.std(ddof=1))
     t = T975.get(n - 1, 1.96)
-    return {'mean': mean, 'half': float(t * sd / math.sqrt(n)), 'n': n, 'sd': sd}
+    return {
+        'mean': mean,
+        'half': float(t * sd / math.sqrt(n)),
+        'n': n,
+        'sd': sd,
+    }
 
 
 def _seed_from_dir(root: Path) -> int:
     m = re.search(r'(\d+)$', root.name)
     if not m:
-        raise ValueError(f'Cannot infer seed index from directory name: {root.name}')
+        raise ValueError(
+            f'Cannot infer seed index from directory name: {root.name}'
+        )
     return int(m.group(1))
 
 
@@ -98,38 +121,56 @@ def _find_episodes(base: Path, row: int) -> Path | None:
             return path
     runs_dir = base / 'runs'
     if runs_dir.is_dir():
-        for pattern in (f'r{row}_*/episodes.parquet', f'*/r{row}_*/episodes.parquet', f'*/row{row}/episodes.parquet'):
+        for pattern in (
+            f'r{row}_*/episodes.parquet',
+            f'*/r{row}_*/episodes.parquet',
+            f'*/row{row}/episodes.parquet',
+        ):
             matches = sorted(runs_dir.glob(pattern))
             if matches:
                 return matches[0]
     return None
 
 
-def collect_per_seed(roots: list[Path], shared_root: Path | None, ks: list[int]) -> pd.DataFrame:
+def collect_per_seed(
+    roots: list[Path], shared_root: Path | None, ks: list[int]
+) -> pd.DataFrame:
     """Read episode logs from per-seed result directories into a flat DataFrame."""
     records = []
     for root in roots:
         seed = _seed_from_dir(root)
         for row in ROWS:
-            base = shared_root if (shared_root and row in MODEL_FREE_ROWS) else root
+            base = (
+                shared_root
+                if (shared_root and row in MODEL_FREE_ROWS)
+                else root
+            )
             ep_path = _find_episodes(base, row)
             if ep_path is None:
                 continue
             df = pd.read_parquet(ep_path)
             df = df[df['k'].isin(ks)]
             for k, grp in df.groupby('k'):
-                records.append({
-                    'seed': seed,
-                    'row': row,
-                    'k': int(k),
-                    'n': len(grp),
-                    'solved': int(grp['solved'].sum()),
-                    'success_pct': float(100.0 * grp['solved'].mean()),
-                    'model_free': row in MODEL_FREE_ROWS,
-                })
+                records.append(
+                    {
+                        'seed': seed,
+                        'row': row,
+                        'k': int(k),
+                        'n': len(grp),
+                        'solved': int(grp['solved'].sum()),
+                        'success_pct': float(100.0 * grp['solved'].mean()),
+                        'model_free': row in MODEL_FREE_ROWS,
+                    }
+                )
     if not records:
-        raise ValueError(f'No episode logs found under roots={roots} (shared_root={shared_root}) for ks={ks}')
-    return pd.DataFrame(records).sort_values(['seed', 'row', 'k']).reset_index(drop=True)
+        raise ValueError(
+            f'No episode logs found under roots={roots} (shared_root={shared_root}) for ks={ks}'
+        )
+    return (
+        pd.DataFrame(records)
+        .sort_values(['seed', 'row', 'k'])
+        .reset_index(drop=True)
+    )
 
 
 def summarize_table(per_seed: pd.DataFrame, ks: list[int]) -> dict:
@@ -147,7 +188,11 @@ def summarize_table(per_seed: pd.DataFrame, ks: list[int]) -> dict:
             vals = [lookup.get((s, row, k)) for s in seeds]
             if row in MODEL_FREE_ROWS:
                 first = next((v for v in vals if v is not None), None)
-                main_table[str(row)][str(k)] = {'mean': first, 'half': None, 'n': 1}
+                main_table[str(row)][str(k)] = {
+                    'mean': first,
+                    'half': None,
+                    'n': 1,
+                }
             else:
                 main_table[str(row)][str(k)] = student_ci(vals)
 
@@ -178,11 +223,13 @@ def summarize_table(per_seed: pd.DataFrame, ks: list[int]) -> dict:
             conditional[name][str(k)] = {**student_ci(vals), 'rows': [hi, lo]}
 
     gap = {
-        str(k): student_ci([
-            lookup[(s, 8, k)] - lookup[(s, 1, k)]
-            for s in seeds
-            if (s, 1, k) in lookup and (s, 8, k) in lookup
-        ])
+        str(k): student_ci(
+            [
+                lookup[(s, 8, k)] - lookup[(s, 1, k)]
+                for s in seeds
+                if (s, 1, k) in lookup and (s, 8, k) in lookup
+            ]
+        )
         for k in ks
     }
 
@@ -190,7 +237,10 @@ def summarize_table(per_seed: pd.DataFrame, ks: list[int]) -> dict:
         'seeds': seeds,
         'n_seeds': len(seeds),
         'ks': ks,
-        'spec': {str(r): {'model': m, 'cost': c, 'search': s} for r, (m, c, s) in SPEC.items()},
+        'spec': {
+            str(r): {'model': m, 'cost': c, 'search': s}
+            for r, (m, c, s) in SPEC.items()
+        },
         'main_table_success_pct': main_table,
         'contributions_pp': shapley,
         'conditional_effects_pp': conditional,
@@ -201,7 +251,9 @@ def summarize_table(per_seed: pd.DataFrame, ks: list[int]) -> dict:
 def format_markdown(summary: dict) -> str:
     """Format the 8-row success table as clean Markdown."""
     ks = summary['ks']
-    header = '| Row | Oracle Replaced | ' + ' | '.join(f'k={k}' for k in ks) + ' |'
+    header = (
+        '| Row | Oracle Replaced | ' + ' | '.join(f'k={k}' for k in ks) + ' |'
+    )
     sep = '|:---:|:---|' + ':---:|' * len(ks)
     lines = [header, sep]
     for row in ROWS:
@@ -214,7 +266,9 @@ def format_markdown(summary: dict) -> str:
                 cells.append(f'{cell["mean"]:.1f}')
             else:
                 cells.append(f'{cell["mean"]:.1f} +/- {cell["half"]:.1f}')
-        lines.append(f'| {row} | {ROW_LABELS[row]} | ' + ' | '.join(cells) + ' |')
+        lines.append(
+            f'| {row} | {ROW_LABELS[row]} | ' + ' | '.join(cells) + ' |'
+        )
     lines.append('')
     lines.append(
         f'Success rate in %, mean across {summary["n_seeds"]} seeds +/- 95% Student CI. '
@@ -224,12 +278,34 @@ def format_markdown(summary: dict) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description='Aggregate Two-Room 8-row diagnostic results.')
-    parser.add_argument('--per-seed-csv', type=Path, default=None, help='Existing per_seed.csv to summarize')
-    parser.add_argument('--roots', nargs='*', type=Path, default=[], help='Per-seed evaluation directories')
-    parser.add_argument('--shared-root', type=Path, default=None, help='Shared directory for rows 4 and 8')
-    parser.add_argument('--ks', default='25,50,100,200', help='Comma-separated horizon offsets')
-    parser.add_argument('--out-dir', type=Path, required=True, help='Output directory')
+    parser = argparse.ArgumentParser(
+        description='Aggregate Two-Room 8-row diagnostic results.'
+    )
+    parser.add_argument(
+        '--per-seed-csv',
+        type=Path,
+        default=None,
+        help='Existing per_seed.csv to summarize',
+    )
+    parser.add_argument(
+        '--roots',
+        nargs='*',
+        type=Path,
+        default=[],
+        help='Per-seed evaluation directories',
+    )
+    parser.add_argument(
+        '--shared-root',
+        type=Path,
+        default=None,
+        help='Shared directory for rows 4 and 8',
+    )
+    parser.add_argument(
+        '--ks', default='25,50,100,200', help='Comma-separated horizon offsets'
+    )
+    parser.add_argument(
+        '--out-dir', type=Path, required=True, help='Output directory'
+    )
     args = parser.parse_args(argv)
 
     ks = [int(x) for x in args.ks.split(',') if x.strip()]
@@ -243,7 +319,9 @@ def main(argv: list[str] | None = None) -> int:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     per_seed.to_csv(args.out_dir / 'per_seed.csv', index=False)
     summary = summarize_table(per_seed, ks)
-    (args.out_dir / 'numbers.json').write_text(json.dumps(summary, indent=2) + '\n')
+    (args.out_dir / 'numbers.json').write_text(
+        json.dumps(summary, indent=2) + '\n'
+    )
     (args.out_dir / 'main_table.md').write_text(format_markdown(summary))
     print(f'Wrote summary for {summary["n_seeds"]} seeds to {args.out_dir}')
     return 0

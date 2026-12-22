@@ -94,6 +94,7 @@ python scripts/research/run.py tworoom_analyze -- \
 - `scripts/train/lewm.py`, `scripts/train/config/tworoom_lewm.yaml` - Base LeWM training with episode-level splits and optional `trackio` logging.
 - `scripts/research/run.py` - unified CLI wrapper for reproducible runs and manifest logging.
 - `scripts/research/tworoom/geometry.py` - Two-Room free-space projection, swept simulator rollout, and exact $D_\infty / S$ shortest-path distance.
+- `scripts/research/tworoom/oracles.py` - GPU frame renderer, action scaler, HDF5 frame reader, and 2 px lattice 1-NN position reader.
 - `scripts/research/tworoom/eval.py` - 8-row (`Model x Cost x Search`) evaluator.
 - `scripts/research/tworoom/analyze.py` - 8-seed table, 95% Student CI, and Shapley decomposition.
 - `benchmark/tworoom/` - frozen episode splits (`splits/`) and 1,000-task benchmark list (`tasks/`).

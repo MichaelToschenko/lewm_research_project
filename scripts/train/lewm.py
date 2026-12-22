@@ -8,16 +8,17 @@ import hydra
 import lightning as pl
 import numpy as np
 import stable_pretraining as spt
-import stable_worldmodel as swm
 import torch
 from lightning.pytorch.callbacks import Callback
 from lightning.pytorch.loggers import Logger, WandbLogger
 from omegaconf import OmegaConf, open_dict
 from stable_pretraining import data as dt
+from torchvision.transforms import v2
+
+import stable_worldmodel as swm
 from stable_worldmodel.data import column_normalizer as get_column_normalizer
 from stable_worldmodel.wm.loss import SIGReg
 from stable_worldmodel.wm.utils import save_pretrained
-from torchvision.transforms import v2
 
 
 def get_img_preprocessor(img_size: int = 224):
@@ -36,15 +37,23 @@ def get_img_preprocessor(img_size: int = 224):
 def load_episode_splits(splits_dir: str, dataset, generator=None):
     """Build disjoint train/val subsets from episode ID lists."""
     base = Path(splits_dir)
-    train_eps = set(np.loadtxt(base / 'train_episodes.txt', dtype=np.int64, ndmin=1).tolist())
-    val_eps = set(np.loadtxt(base / 'val_episodes.txt', dtype=np.int64, ndmin=1).tolist())
+    train_eps = set(
+        np.loadtxt(
+            base / 'train_episodes.txt', dtype=np.int64, ndmin=1
+        ).tolist()
+    )
+    val_eps = set(
+        np.loadtxt(base / 'val_episodes.txt', dtype=np.int64, ndmin=1).tolist()
+    )
     if train_eps & val_eps:
         raise ValueError('Train and validation episode splits overlap.')
     ep_ids = np.array([ep for ep, _ in dataset.clip_indices], dtype=np.int64)
     train_idx = np.flatnonzero(np.isin(ep_ids, list(train_eps)))
     val_idx = np.flatnonzero(np.isin(ep_ids, list(val_eps)))
     if len(train_idx) == 0 or len(val_idx) == 0:
-        raise ValueError(f'Empty split in {splits_dir}: train={len(train_idx)}, val={len(val_idx)}')
+        raise ValueError(
+            f'Empty split in {splits_dir}: train={len(train_idx)}, val={len(val_idx)}'
+        )
     # Shuffle val indices so SIGReg sees diverse episodes per batch (val loader uses shuffle=False).
     if generator is not None:
         perm = torch.randperm(len(val_idx), generator=generator).numpy()
@@ -248,11 +257,14 @@ def run(cfg):
         swm.data.utils.get_cache_dir(sub_folder='checkpoints'),
         cfg.output_model_name,
     )
-    if ckpt_dir.exists() and not cfg.get('overwrite', False):
-        if any(ckpt_dir.glob('weights_epoch_*.pt')):
-            raise FileExistsError(
-                f'Checkpoints already exist in {ckpt_dir}; set overwrite=true to replace.'
-            )
+    if (
+        ckpt_dir.exists()
+        and not cfg.get('overwrite', False)
+        and any(ckpt_dir.glob('weights_epoch_*.pt'))
+    ):
+        raise FileExistsError(
+            f'Checkpoints already exist in {ckpt_dir}; set overwrite=true to replace.'
+        )
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
     loggers = []
@@ -311,7 +323,6 @@ def run(cfg):
                 indent=2,
             )
         )
-    return
 
 
 if __name__ == '__main__':

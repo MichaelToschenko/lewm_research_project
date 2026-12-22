@@ -56,12 +56,17 @@ def _resolve_lab_dir(explicit: str | None) -> Path:
 
 
 def _sync_lab(lab_dir: Path, run_dir: Path, run_id: str, push: bool) -> None:
-    if lab_dir.resolve() == REPO_ROOT.resolve() or not (lab_dir / '.git').exists():
+    if (
+        lab_dir.resolve() == REPO_ROOT.resolve()
+        or not (lab_dir / '.git').exists()
+    ):
         return
     rel = str(run_dir.relative_to(lab_dir))
     rc, _ = _git(['add', rel], lab_dir)
     if rc != 0:
-        print(f'[run.py] warning: git add failed in {lab_dir}', file=sys.stderr)
+        print(
+            f'[run.py] warning: git add failed in {lab_dir}', file=sys.stderr
+        )
         return
     rc, _ = _git(['commit', '-m', f'run: {run_id}'], lab_dir)
     if rc != 0:
@@ -69,7 +74,10 @@ def _sync_lab(lab_dir: Path, run_dir: Path, run_id: str, push: bool) -> None:
     if push:
         rc, _ = _git(['push'], lab_dir)
         if rc != 0:
-            print(f'[run.py] warning: git push failed in {lab_dir}', file=sys.stderr)
+            print(
+                f'[run.py] warning: git push failed in {lab_dir}',
+                file=sys.stderr,
+            )
 
 
 def parse_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
@@ -78,11 +86,25 @@ def parse_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
         description='Run a training, evaluation, or analysis command and record a run manifest.',
     )
     parser.add_argument('tag', help='Short run tag (e.g. tworoom_lewm_s0)')
-    parser.add_argument('--lab-dir', default=None, help='Path to lab directory (default: $LEWM_LAB_DIR or ../lewm-lab)')
-    parser.add_argument('--no-push', action='store_true', help='Skip best-effort git push in lab repo')
-    parser.add_argument('--no-sync', action='store_true', help='Skip git commit/push in lab repo')
+    parser.add_argument(
+        '--lab-dir',
+        default=None,
+        help='Path to lab directory (default: $LEWM_LAB_DIR or ../lewm-lab)',
+    )
+    parser.add_argument(
+        '--no-push',
+        action='store_true',
+        help='Skip best-effort git push in lab repo',
+    )
+    parser.add_argument(
+        '--no-sync',
+        action='store_true',
+        help='Skip git commit/push in lab repo',
+    )
     if '--' not in argv:
-        parser.error('Pass the command to execute after "--", e.g.: run.py tag -- python ...')
+        parser.error(
+            'Pass the command to execute after "--", e.g.: run.py tag -- python ...'
+        )
     split_at = argv.index('--')
     args = parser.parse_args(argv[:split_at])
     cmd = argv[split_at + 1 :]
