@@ -353,3 +353,627 @@ def test_eval_scaler_reference_1nn_and_streaming_grid(tmp_path: Path):
         [[20.0, 20.0], [20.0, 20.0], [160.0, 180.0]],
     )
     assert loaded.predict_xy(torch.empty((0, 3))).shape == (0, 2)
+
+
+def test_action_scaler_bounds_zero_autograd_and_require_stats(tmp_path: Path):
+    """ActionScaler bounds, zero_norm_block, norm_to_env_tensor, require_stats."""
+    scaler = O.ActionScaler(
+        mean=np.array([-0.00020, -0.02185]),
+        scale=np.array([0.86784, 0.87045]),
+    )
+    low_t, high_t = scaler.bounds_tensors('cpu')
+    assert low_t.shape == (10,)
+    assert high_t.shape == (10,)
+    assert np.allclose(low_t[:2].numpy(), [-1.15205, -1.12373], atol=1e-4)
+    assert np.allclose(high_t[:2].numpy(), [1.15251, 1.17394], atol=1e-4)
+    assert torch.equal(low_t, low_t[:2].repeat(5))
+    assert torch.equal(high_t, high_t[:2].repeat(5))
+
+    zblock = scaler.zero_norm_block('cpu')
+    assert zblock.shape == (5, 10)
+    expected_z = torch.as_tensor(
+        scaler.env_to_norm(np.zeros((1, 25, 2), dtype=np.float32), n_blocks=5)[
+            0
+        ]
+    )
+    torch.testing.assert_close(zblock, expected_z)
+    assert np.allclose(zblock[0, :2].numpy(), [0.00023, 0.02510], atol=1e-4)
+
+    plans_norm = torch.randn(
+        (2, 5, 10), dtype=torch.float32, requires_grad=True
+    )
+    plans_env = scaler.norm_to_env_tensor(plans_norm)
+    assert plans_env.shape == (2, 25, 2)
+    assert np.allclose(
+        plans_env.detach().numpy(), scaler.norm_to_env(plans_norm), atol=1e-6
+    )
+    plans_env.sum().backward()
+    assert plans_norm.grad is not None
+    assert torch.isfinite(plans_norm.grad).all()
+    expected_grad = torch.tensor(scaler.scale, dtype=torch.float32).repeat(5)
+    torch.testing.assert_close(
+        plans_norm.grad, expected_grad.view(1, 1, 10).expand_as(plans_norm)
+    )
+
+    with pytest.raises(ValueError, match='Action statistics required'):
+        O.ActionScaler.from_sources(
+            cache_path=tmp_path / 'missing_stats.json', require_stats=True
+        )
+
+    cache_file = tmp_path / 'action_stats.json'
+    cache_file.write_text(
+        json.dumps({'mean': [0.1, -0.1], 'scale': [0.5, 0.5]}) + '\n'
+    )
+    loaded_sc = O.ActionScaler.from_sources(
+        cache_path=cache_file, require_stats=True
+    )
+    assert np.allclose(loaded_sc.mean, [0.1, -0.1])
+    assert np.allclose(loaded_sc.scale, [0.5, 0.5])
+
+
+def test_diff_step_and_rollout_pushout_gradients():
+    """diff_step_pushout and diff_rollout_pushout have finite grads at d2 == 0."""
+    # Free step matches G.step_sim.
+    p_free = torch.tensor([[50.0, 50.0]], dtype=torch.float32)
+    a_free = torch.tensor([[0.6, -0.4]], dtype=torch.float32)
+    nxt_diff = O.diff_step_pushout(p_free, a_free).numpy()
+    nxt_sim = G.step_sim(p_free.numpy(), a_free.numpy())
+    assert np.allclose(nxt_diff, nxt_sim, atol=1e-5)
+
+    # Points landing strictly inside the wall rect (d2 == 0) and on corners.
+    p_bad = torch.tensor(
+        [
+            [112.0, 150.0],  # strictly inside wall rect
+            [107.0, 63.0],  # exact wall corner
+            [117.0, 210.0],  # exact opposite wall corner
+            [5.0, 215.0],  # outside [21, 203] frame bounds
+            [104.0, 150.0],  # within radius r of wall face
+        ],
+        dtype=torch.float32,
+        requires_grad=True,
+    )
+    a_zero = torch.zeros_like(p_bad, requires_grad=True)
+    out = O.diff_step_pushout(p_bad, a_zero)
+    assert torch.isfinite(out).all()
+    assert np.all(G.is_free(out.detach().numpy()))
+    out.sum().backward()
+    assert p_bad.grad is not None and torch.isfinite(p_bad.grad).all()
+    assert a_zero.grad is not None and torch.isfinite(a_zero.grad).all()
+
+    # Rollout across 25 steps including wall interior crossing.
+    p0 = torch.tensor([[98.0, 150.0], [45.0, 45.0]], dtype=torch.float32)
+    acts = torch.zeros((2, 25, 2), dtype=torch.float32)
+    acts[0, :, 0] = 1.0  # drives straight into wall at x=107..117
+    acts[1, :, 1] = 0.5
+    acts.requires_grad_(True)
+
+    traj = O.diff_rollout_pushout(p0, acts)
+    assert traj.shape == (2, 26, 2)
+    assert torch.isfinite(traj).all()
+    traj[:, -1].pow(2).sum().backward()
+    assert acts.grad is not None
+    assert torch.isfinite(acts.grad).all()
+    assert acts.grad.abs().sum() > 0
+
+
+def test_gpu_renderer_ste_forward_and_backward():
+    """STE renderer matches render_chw uint8 bit-for-bit and backprops xy."""
+    renderer = O.GpuRenderer(device='cpu', chunk=2)
+    xy = torch.tensor(
+        [[45.3, 60.7], [112.0, 49.0], [175.2, 180.4]],
+        dtype=torch.float32,
+        requires_grad=True,
+    )
+    ste = renderer.render_chw_ste(xy)
+    ref_u8 = renderer.render_chw(xy.detach())
+
+    assert ste.dtype == torch.float32
+    assert ste.shape == (3, 3, 224, 224)
+    assert torch.equal(ste.detach().to(torch.uint8), ref_u8)
+    assert torch.equal(ste.detach(), ref_u8.to(torch.float32))
+
+    # Spatially varying weight ensures non-zero gradient w.r.t. (x, y).
+    gx = torch.linspace(-1.0, 1.0, 224).view(1, 1, 1, 224)
+    gy = torch.linspace(-1.0, 1.0, 224).view(1, 1, 224, 1)
+    loss = (ste * (gx + 2.0 * gy)).sum()
+    loss.backward()
+
+    assert xy.grad is not None
+    assert torch.isfinite(xy.grad).all()
+    assert (xy.grad.abs().sum(dim=-1) > 0).all()
+
+
+def test_soft_knn_cost_and_nn_dist2_fp32():
+    """nn_dist2_fp32 clamps negative rounding errors and soft_knn_cost flows grad."""
+    ref_lat = torch.tensor(
+        [[1000.0, 1000.0, 1000.0], [1002.0, 1000.0, 1000.0]],
+        dtype=torch.float32,
+    )
+    z_dup = ref_lat.clone().detach().requires_grad_(True)
+    d2 = O.nn_dist2_fp32(z_dup, ref_lat)
+    assert d2.shape == (2, 2)
+    assert (d2 >= 0.0).all()
+    assert torch.allclose(torch.diag(d2), torch.zeros(2), atol=1e-4)
+
+    ref_vals = torch.tensor([1.0, 10.0], dtype=torch.float32)
+    z_q = torch.tensor(
+        [[1000.5, 1000.0, 1000.0], [1001.5, 1000.0, 1000.0]],
+        dtype=torch.float32,
+        requires_grad=True,
+    )
+    cost, min_d2 = O.soft_knn_cost(z_q, ref_lat, ref_vals, tau=8.0)
+    assert cost.shape == (2,)
+    assert min_d2.shape == (2,)
+    assert (min_d2 >= 0.0).all()
+
+    manual_d2 = ((z_q.detach()[:, None, :] - ref_lat[None]) ** 2).sum(-1)
+    manual_w = torch.softmax(-manual_d2 / 8.0, dim=-1)
+    manual_cost = (manual_w * ref_vals[None]).sum(-1)
+    torch.testing.assert_close(
+        cost.detach(), manual_cost, atol=1e-3, rtol=1e-4
+    )
+
+    cost.sum().backward()
+    assert z_q.grad is not None
+    assert torch.isfinite(z_q.grad).all()
+    assert z_q.grad.abs().sum() > 0
+
+
+def test_build_steps_grid_2px_and_bilinear_lookup():
+    """92x92 grid is finite on wall corners and bilinear_2px_lookup is exact."""
+    goal_eff = G.project_free(np.array([160.0, 160.0], dtype=np.float32))
+    grid = O.build_steps_grid_2px(goal_eff, device='cpu')
+    assert grid.shape == (92, 92)
+    assert grid.dtype == torch.float32
+    assert torch.isfinite(grid).all()
+
+    corners = torch.tensor(
+        [[21.0, 21.0], [23.0, 25.0], [203.0, 203.0]], dtype=torch.float32
+    )
+    vals_c = O.bilinear_2px_lookup(grid, corners)
+    expected_c = torch.stack([grid[0, 0], grid[1, 2], grid[91, 91]])
+    torch.testing.assert_close(vals_c, expected_c, atol=1e-5, rtol=1e-5)
+
+    midpoint = torch.tensor([[22.0, 24.0]], dtype=torch.float32)
+    val_m = O.bilinear_2px_lookup(grid, midpoint)
+    expected_m = 0.25 * (grid[0, 1] + grid[1, 1] + grid[0, 2] + grid[1, 2])
+    torch.testing.assert_close(val_m[0], expected_m, atol=1e-5, rtol=1e-5)
+
+    xy = torch.tensor(
+        [[60.5, 81.3], [150.2, 120.7]], dtype=torch.float32, requires_grad=True
+    )
+    val_grad = O.bilinear_2px_lookup(grid, xy)
+    val_grad.sum().backward()
+    assert xy.grad is not None
+    assert torch.isfinite(xy.grad).all()
+    assert (xy.grad.abs().sum(dim=-1) > 0).all()
+
+
+class _FakeTwoRoomLeWM(torch.nn.Module):
+    """Minimal differentiable LeWM stand-in for Two-Room eval.py tests."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.bias = torch.nn.Parameter(torch.zeros(2, dtype=torch.float32))
+
+    def encode(self, info: dict) -> dict:
+        pix = info['pixels']
+        emb = (
+            torch.zeros(
+                (pix.shape[0], pix.shape[1], 2),
+                dtype=torch.float32,
+                device=pix.device,
+            )
+            + self.bias * 0.0
+        )
+        info['emb'] = emb
+        return info
+
+    def action_encoder(self, plans: torch.Tensor) -> torch.Tensor:
+        return plans.reshape(plans.shape[0], plans.shape[1], 5, 2).mean(dim=2)
+
+    def predict(self, z: torch.Tensor, act_emb: torch.Tensor) -> torch.Tensor:
+        return z + act_emb
+
+
+def test_row7_hard_1nn_fallback_parity(tmp_path: Path, monkeypatch):
+    """Row 7 triggers fallback iff pgd_hard_1nn_cost < grid_hard_1nn_cost."""
+    monkeypatch.setattr(
+        tw_eval, 'load_pretrained', lambda _: _FakeTwoRoomLeWM()
+    )
+    # Restrict 17 grid blocks to 3 horizontal blocks (3^5 = 243 leaves) so grid
+    # reaches [m, 0] for integer m in [-5, 5] while PGD can move in y as well.
+    monkeypatch.setattr(
+        tw_eval,
+        '_direction_blocks',
+        lambda n_dirs=16: np.repeat(
+            np.array([[[1.0, 0.0]], [[-1.0, 0.0]], [[0.0, 0.0]]], np.float32),
+            5,
+            axis=1,
+        ),
+    )
+
+    ckpt_path = tmp_path / 'dummy.pt'
+    ckpt_path.write_text('stub')
+    tasks_path = tmp_path / 'tasks.parquet'
+    pd.DataFrame(
+        [
+            {
+                'task_id': 0,
+                'start_id': 0,
+                'k': 1,  # budget = 2 steps -> exactly 1 planning call
+                'start_x': 80.0,
+                'start_y': 40.0,
+                'goal_x': 40.0,
+                'goal_y': 40.0,
+            }
+        ]
+    ).to_parquet(tasks_path, index=False)
+
+    # Case A: PGD reaches [0.0, 3.0] (steps=0.0) while all grid leaves stay on
+    # y=0 where steps=56.0 -> pgd_hard_1nn_cost (0.0) < grid_hard_1nn_cost (56.0).
+    nodes_a = np.array([[40.0, 40.0], [180.0, 180.0]], dtype=np.float64)
+    lat_a = np.array([[0.0, 3.0], [0.0, 0.0]], dtype=np.float32)
+    ref_a = tmp_path / 'ref_a.npz'
+    O.Reference(
+        nodes_a, lat_a, device=torch.device('cpu'), ckpt=str(ckpt_path)
+    ).save(ref_a)
+
+    out_a = tmp_path / 'out_a'
+    rc_a = tw_eval.main(
+        [
+            '--row',
+            '7',
+            '--search',
+            'pgd',
+            '--tasks',
+            str(tasks_path),
+            '--ckpt',
+            str(ckpt_path),
+            '--ref',
+            str(ref_a),
+            '--action-mean',
+            '0.0',
+            '0.0',
+            '--action-scale',
+            '1.0',
+            '1.0',
+            '--out-dir',
+            str(out_a),
+            '--device',
+            'cpu',
+        ]
+    )
+    assert rc_a == 0
+    ep_a = pd.read_parquet(out_a / 'row_7' / 'episodes.parquet')
+    pl_a = pd.read_parquet(out_a / 'row_7' / 'plannings.parquet')
+    assert int(ep_a['pgd_fallbacks'].iloc[0]) == 1
+    assert int(ep_a['cem_fallbacks'].iloc[0]) == 0
+    assert bool(pl_a['fallback_used'].iloc[0]) is True
+    assert np.isclose(pl_a['pred_x'].iloc[0], 40.0)
+    assert np.isclose(pl_a['pred_y'].iloc[0], 40.0)
+
+    # Case B: J_soft(PGD) < J_soft(grid), but pgd_hard_1nn_cost >= grid_hard_1nn_cost.
+    # [2.0, 0.0] is grid-reachable and has hard 1-NN steps=0.0, surrounded by
+    # 10 high-cost decoys at [2.01, 0.0] (steps=56.0) making its J_soft ~ 50.9.
+    # [0.0, 4.0] has steps=10.0 and J_soft ~ 10.0 (< 50.9), so PGD picks [0.0, 4.0]
+    # with pgd_hard_1nn_cost=10.0 >= grid_hard_1nn_cost=0.0 -> NO fallback.
+    nodes_b = np.array(
+        [
+            [40.0, 40.0],
+            *([[180.0, 180.0]] * 10),
+            [65.0, 40.0],
+        ],
+        dtype=np.float64,
+    )
+    lat_b = np.array(
+        [
+            [2.0, 0.0],
+            *([[2.01, 0.0]] * 10),
+            [0.0, 4.0],
+        ],
+        dtype=np.float32,
+    )
+    ref_b = tmp_path / 'ref_b.npz'
+    O.Reference(
+        nodes_b, lat_b, device=torch.device('cpu'), ckpt=str(ckpt_path)
+    ).save(ref_b)
+
+    out_b = tmp_path / 'out_b'
+    rc_b = tw_eval.main(
+        [
+            '--row',
+            '7',
+            '--search',
+            'pgd',
+            '--tasks',
+            str(tasks_path),
+            '--ckpt',
+            str(ckpt_path),
+            '--ref',
+            str(ref_b),
+            '--action-mean',
+            '0.0',
+            '0.0',
+            '--action-scale',
+            '1.0',
+            '1.0',
+            '--out-dir',
+            str(out_b),
+            '--device',
+            'cpu',
+        ]
+    )
+    assert rc_b == 0
+    ep_b = pd.read_parquet(out_b / 'row_7' / 'episodes.parquet')
+    pl_b = pd.read_parquet(out_b / 'row_7' / 'plannings.parquet')
+    assert int(ep_b['pgd_fallbacks'].iloc[0]) == 0
+    assert int(ep_b['cem_fallbacks'].iloc[0]) == 0
+    assert bool(pl_b['fallback_used'].iloc[0]) is False
+    assert np.isclose(pl_b['pred_x'].iloc[0], 40.0)
+    assert np.isclose(pl_b['pred_y'].iloc[0], 40.0)
+
+
+def test_full_trajectory_logging_and_solved_at_t0(tmp_path: Path, monkeypatch):
+    """100% episode logging produces steps, plannings, episodes, and summary."""
+    tasks_path = tmp_path / 'tasks.parquet'
+    pd.DataFrame(
+        [
+            # Episode 0: solved_at_t0 (distance < 16.0).
+            {
+                'task_id': 10,
+                'start_id': 0,
+                'k': 25,
+                'start_x': 40.0,
+                'start_y': 40.0,
+                'goal_x': 43.0,
+                'goal_y': 44.0,
+            },
+            # Episode 1: multi-step episode.
+            {
+                'task_id': 11,
+                'start_id': 1,
+                'k': 25,
+                'start_x': 40.0,
+                'start_y': 40.0,
+                'goal_x': 85.0,
+                'goal_y': 40.0,
+            },
+        ]
+    ).to_parquet(tasks_path, index=False)
+
+    # Row 4 requires explicit action statistics when no dataset/cache exists.
+    with pytest.raises(ValueError, match='Action statistics required'):
+        tw_eval.main(
+            [
+                '--row',
+                '4',
+                '--search',
+                'pgd',
+                '--tasks',
+                str(tasks_path),
+                '--out-dir',
+                str(tmp_path / 'missing_stats'),
+                '--device',
+                'cpu',
+            ]
+        )
+
+    out_r4 = tmp_path / 'out_r4'
+    rc_r4 = tw_eval.main(
+        [
+            '--row',
+            '4',
+            '--search',
+            'pgd',
+            '--tasks',
+            str(tasks_path),
+            '--action-mean',
+            '0.0',
+            '0.0',
+            '--action-scale',
+            '1.0',
+            '1.0',
+            '--out-dir',
+            str(out_r4),
+            '--device',
+            'cpu',
+        ]
+    )
+    assert rc_r4 == 0
+
+    row4_dir = out_r4 / 'row_4'
+    ep = pd.read_parquet(row4_dir / 'episodes.parquet')
+    steps = pd.read_parquet(row4_dir / 'steps.parquet')
+    plans = pd.read_parquet(row4_dir / 'plannings.parquet')
+    summary = json.loads((row4_dir / 'summary.json').read_text())
+
+    assert len(ep) == 2
+    assert set(ep['task_id']) == {10, 11}
+    assert (ep['cem_fallbacks'] == 0).all()
+    assert (ep['pgd_fallbacks'] == 0).all()
+    assert np.isnan(ep['mean_nn_dist2']).all()
+    assert np.isnan(ep['max_nn_dist2']).all()
+
+    ep0 = ep[ep['task_id'] == 10].iloc[0]
+    assert bool(ep0['solved']) is True
+    assert int(ep0['solved_step']) == 0
+    assert int(ep0['n_plannings']) == 0
+
+    expected_step_cols = [
+        'task_id',
+        'start_id',
+        'k',
+        'row',
+        't',
+        'planning_idx',
+        'x',
+        'y',
+    ]
+    assert list(steps.columns) == expected_step_cols
+    assert set(steps['task_id']) == {10, 11}
+    s0 = steps[steps['task_id'] == 10]
+    assert len(s0) == 1
+    assert int(s0['t'].iloc[0]) == 0
+    assert int(s0['planning_idx'].iloc[0]) == -1
+    assert np.isclose(s0['x'].iloc[0], 40.0)
+    assert np.isclose(s0['y'].iloc[0], 40.0)
+
+    s1 = steps[steps['task_id'] == 11].sort_values('t')
+    assert int(s1['t'].iloc[0]) == 0
+    assert int(s1['planning_idx'].iloc[0]) == -1
+    assert (s1['t'].iloc[1:].to_numpy() == np.arange(1, len(s1))).all()
+    assert (s1['planning_idx'].iloc[1:] >= 0).all()
+
+    expected_plan_cols = [
+        'task_id',
+        'start_id',
+        'k',
+        'row',
+        'planning_idx',
+        'env_step_start',
+        'agent_x',
+        'agent_y',
+        'plan',
+        'planner_cost',
+        'pred_x',
+        'pred_y',
+        'fallback_used',
+        'nn_dist2',
+    ]
+    assert list(plans.columns) == expected_plan_cols
+    assert len(plans) >= 1
+    assert set(plans['task_id']) == {11}
+    assert all(len(p) == 50 for p in plans['plan'])
+    assert np.isfinite(plans['pred_x']).all()
+    assert np.isfinite(plans['pred_y']).all()
+    assert np.isnan(plans['nn_dist2']).all()
+
+    assert summary['row'] == 4
+    assert summary['search'] == 'pgd'
+    assert summary['cem_fallbacks'] == 0
+    assert summary['pgd_fallbacks'] == 0
+    assert summary['search_seed'] == 0
+    assert isinstance(summary['pgd_config'], dict)
+    assert '25' in summary['by_k']
+
+    # Edge case: all tasks solved_at_t0 -> typed empty plannings.parquet.
+    t0_only = tmp_path / 't0_only.parquet'
+    pd.DataFrame(
+        [
+            {
+                'task_id': 99,
+                'start_id': 0,
+                'k': 25,
+                'start_x': 40.0,
+                'start_y': 40.0,
+                'goal_x': 41.0,
+                'goal_y': 41.0,
+            }
+        ]
+    ).to_parquet(t0_only, index=False)
+    out_empty_plans = tmp_path / 'out_empty_plans'
+    assert (
+        tw_eval.main(
+            [
+                '--row',
+                '4',
+                '--search',
+                'pgd',
+                '--tasks',
+                str(t0_only),
+                '--action-mean',
+                '0.0',
+                '0.0',
+                '--action-scale',
+                '1.0',
+                '1.0',
+                '--out-dir',
+                str(out_empty_plans),
+                '--device',
+                'cpu',
+            ]
+        )
+        == 0
+    )
+    empty_pl = pd.read_parquet(out_empty_plans / 'row_4' / 'plannings.parquet')
+    assert list(empty_pl.columns) == expected_plan_cols
+    assert len(empty_pl) == 0
+
+    # Row 3 PGD logs finite nn_dist2 in plannings and mean/max in episodes.
+    monkeypatch.setattr(
+        tw_eval, 'load_pretrained', lambda _: _FakeTwoRoomLeWM()
+    )
+    ckpt_path = tmp_path / 'dummy_r3.pt'
+    ckpt_path.write_text('stub')
+    ref_path = tmp_path / 'ref_r3.npz'
+    O.Reference(
+        np.array([[40.0, 40.0], [85.0, 40.0]], dtype=np.float64),
+        np.array([[0.0, 0.0], [3.0, 0.0]], dtype=np.float32),
+        device=torch.device('cpu'),
+        ckpt=str(ckpt_path),
+    ).save(ref_path)
+    out_r3 = tmp_path / 'out_r3'
+    assert (
+        tw_eval.main(
+            [
+                '--row',
+                '3',
+                '--search',
+                'pgd',
+                '--tasks',
+                str(tasks_path),
+                '--ckpt',
+                str(ckpt_path),
+                '--ref',
+                str(ref_path),
+                '--action-mean',
+                '0.0',
+                '0.0',
+                '--action-scale',
+                '1.0',
+                '1.0',
+                '--out-dir',
+                str(out_r3),
+                '--device',
+                'cpu',
+            ]
+        )
+        == 0
+    )
+    ep_r3 = pd.read_parquet(out_r3 / 'row_3' / 'episodes.parquet')
+    pl_r3 = pd.read_parquet(out_r3 / 'row_3' / 'plannings.parquet')
+    ep_r3_t0 = ep_r3[ep_r3['task_id'] == 10].iloc[0]
+    ep_r3_ms = ep_r3[ep_r3['task_id'] == 11].iloc[0]
+    assert np.isnan(ep_r3_t0['mean_nn_dist2'])
+    assert np.isnan(ep_r3_t0['max_nn_dist2'])
+    assert (
+        np.isfinite(ep_r3_ms['mean_nn_dist2'])
+        and ep_r3_ms['mean_nn_dist2'] >= 0.0
+    )
+    assert ep_r3_ms['max_nn_dist2'] >= ep_r3_ms['mean_nn_dist2']
+    assert np.isfinite(pl_r3['nn_dist2']).all()
+    assert (pl_r3['nn_dist2'] >= 0.0).all()
+
+    # Row 8 default --search cem keeps pgd_fallbacks == 0 and logs trajectories.
+    out_r8 = tmp_path / 'out_r8'
+    assert (
+        tw_eval.main(
+            [
+                '--row',
+                '8',
+                '--tasks',
+                str(tasks_path),
+                '--out-dir',
+                str(out_r8),
+                '--device',
+                'cpu',
+            ]
+        )
+        == 0
+    )
+    ep_r8 = pd.read_parquet(out_r8 / 'row_8' / 'episodes.parquet')
+    summary_r8 = json.loads((out_r8 / 'row_8' / 'summary.json').read_text())
+    assert summary_r8['search'] == 'cem'
+    assert summary_r8['pgd_fallbacks'] == 0
+    assert (ep_r8['pgd_fallbacks'] == 0).all()

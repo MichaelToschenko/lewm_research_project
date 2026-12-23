@@ -98,6 +98,9 @@ class GpuRenderer:
         self.h, self.w = h, w
         self.base_f = img.to(dtype=torch.float32, device=self.device)
         self.color = [float(int(x)) for x in vs['agent']['color'].value]
+        self.color_t = torch.tensor(
+            self.color, dtype=torch.float32, device=self.device
+        )
         std = max(1e-6, float(vs['agent']['radius'].value.item()))
         self.den = torch.tensor(
             2.0 * std * std, dtype=torch.float32, device=self.device
@@ -105,12 +108,20 @@ class GpuRenderer:
         self.gy = env.grid_y.to(self.device)
         self.gx = env.grid_x.to(self.device)
 
-    @torch.inference_mode()
-    def render_chw(self, xy: np.ndarray) -> torch.Tensor:
+    @torch.no_grad()
+    def render_chw(self, xy: np.ndarray | torch.Tensor) -> torch.Tensor:
         """Render N positions (N, 2) into (N, 3, 224, 224) uint8 tensor."""
-        p = torch.as_tensor(
-            np.asarray(xy, dtype=np.float32).reshape(-1, 2), device=self.device
-        )
+        if isinstance(xy, torch.Tensor):
+            p = (
+                xy.detach()
+                .to(device=self.device, dtype=torch.float32)
+                .reshape(-1, 2)
+            )
+        else:
+            p = torch.as_tensor(
+                np.asarray(xy, dtype=np.float32).reshape(-1, 2),
+                device=self.device,
+            )
         if len(p) and (p.min() < 0 or p.max() > self.w - 1):
             raise ValueError('Agent position outside [0, 223] frame bounds.')
         out = torch.empty(
@@ -134,6 +145,33 @@ class GpuRenderer:
                     self.base_f[c] * one_m_a + self.color[c] * a
                 ).to(torch.uint8)
         return out
+
+    def render_chw_ste(self, xy: torch.Tensor) -> torch.Tensor:
+        """Render (N, 2) positions with uint8 forward and smooth STE backward."""
+        xy_c = (
+            xy.reshape(-1, 2)
+            .to(device=self.device, dtype=torch.float32)
+            .clamp(0.0, float(self.w - 1))
+        )
+        with torch.no_grad():
+            img_u8 = self.render_chw(xy_c.detach())
+        n_tot = xy_c.shape[0]
+        if n_tot == 0:
+            return img_u8.to(torch.float32)
+        color_v = self.color_t.view(1, 3, 1, 1)
+        base_v = self.base_f.unsqueeze(0)
+        chunks = []
+        for i in range(0, n_tot, self.chunk):
+            q = xy_c[i : i + self.chunk]
+            n = q.shape[0]
+            dx = self.gx.unsqueeze(0) - q[:, 0].view(n, 1, 1)
+            dy = self.gy.unsqueeze(0) - q[:, 1].view(n, 1, 1)
+            e = torch.exp(-(dx * dx + dy * dy) / self.den)
+            m = e.amax(dim=(1, 2), keepdim=True).clamp(min=1e-12)
+            a = (e / m).clamp(0.0, 1.0).unsqueeze(1)
+            chunks.append(base_v * (1.0 - a) + color_v * a)
+        img_f32 = chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=0)
+        return img_u8.to(torch.float32) + (img_f32 - img_f32.detach())
 
 
 class ActionScaler:
@@ -168,6 +206,7 @@ class ActionScaler:
         mean: list[float] | None = None,
         scale: list[float] | None = None,
         cache_path: Path | None = None,
+        require_stats: bool = False,
     ) -> ActionScaler:
         if mean is not None and scale is not None:
             return cls(mean, scale)
@@ -204,7 +243,60 @@ class ActionScaler:
                     + '\n'
                 )
             return inst
+        if require_stats:
+            raise ValueError(
+                'Action statistics required: pass --dataset, --action-mean/--action-scale, or a cached stats file.'
+            )
         return cls()
+
+    def bounds_tensors(
+        self,
+        device: torch.device | str,
+        dtype: torch.dtype = torch.float32,
+        n_steps_per_block: int = 5,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return normalized [-1, 1] box bounds tiled to (2 * n_steps_per_block,)."""
+        low2 = (-1.0 - self.mean) / self.scale
+        high2 = (1.0 - self.mean) / self.scale
+        low_block = np.tile(low2, int(n_steps_per_block))
+        high_block = np.tile(high2, int(n_steps_per_block))
+        return (
+            torch.as_tensor(low_block, device=device, dtype=dtype),
+            torch.as_tensor(high_block, device=device, dtype=dtype),
+        )
+
+    def zero_norm_block(
+        self,
+        device: torch.device | str,
+        n_blocks: int = 5,
+        dtype: torch.dtype = torch.float32,
+    ) -> torch.Tensor:
+        """Return env_to_norm(0) tiled to shape (n_blocks, 10)."""
+        return torch.as_tensor(
+            self.env_to_norm(
+                np.zeros((1, n_blocks * 5, 2), dtype=np.float32),
+                n_blocks=n_blocks,
+            )[0],
+            device=device,
+            dtype=dtype,
+        )
+
+    def norm_to_env_tensor(self, plans_norm: torch.Tensor) -> torch.Tensor:
+        """Differentiable norm -> env map preserving autograd."""
+        n_steps_per_block = plans_norm.shape[-1] // 2
+        out_shape = (
+            *plans_norm.shape[:-2],
+            plans_norm.shape[-2] * n_steps_per_block,
+            2,
+        )
+        flat = plans_norm.float().reshape(*plans_norm.shape[:-2], -1, 2)
+        mean_t = torch.as_tensor(
+            self.mean, device=plans_norm.device, dtype=torch.float32
+        )
+        scale_t = torch.as_tensor(
+            self.scale, device=plans_norm.device, dtype=torch.float32
+        )
+        return (flat * scale_t + mean_t).reshape(out_shape)
 
     def env_to_norm(
         self, plans_env: np.ndarray, n_blocks: int = 5
@@ -346,7 +438,7 @@ class Reference:
             ckpt=saved,
         )
 
-    @torch.inference_mode()
+    @torch.no_grad()
     def nearest_idx_tensor(
         self, z: torch.Tensor, exact: bool = False
     ) -> torch.Tensor:
@@ -392,3 +484,140 @@ class Reference:
 
     def predict_xy(self, z: torch.Tensor) -> np.ndarray:
         return self.nodes[self.nearest_idx(z, exact=True)]
+
+
+def diff_step_pushout(
+    pos: torch.Tensor,
+    act: torch.Tensor,
+    speed: float = G.SPEED,
+    eps: float = 1e-12,
+) -> torch.Tensor:
+    """Differentiable single-step Two-Room kinematics with wall pushout."""
+    nxt = pos + act.clamp(-1.0, 1.0) * float(speed)
+    x = nxt[..., 0].clamp(G.GEOM.lo, G.GEOM.hi)
+    y = nxt[..., 1].clamp(G.GEOM.lo, G.GEOM.hi)
+    r = float(G.GEOM.r)
+    rr = float(G.GEOM.rr)
+    for x0, x1, y0, y1 in G.GEOM.rects:
+        qx = x.clamp(x0, x1)
+        qy = y.clamp(y0, y1)
+        dx = x - qx
+        dy = y - qy
+        d2 = dx * dx + dy * dy
+        d = torch.sqrt(d2.clamp(min=eps))
+        rx = qx + dx * (r / d)
+        ry = qy + dy * (r / d)
+
+        face_dists = torch.stack([x - x0, x1 - x, y - y0, y1 - y], dim=-1)
+        face_idx = torch.argmin(face_dists, dim=-1)
+        fx = torch.where(
+            face_idx == 0,
+            torch.full_like(x, x0 - r),
+            torch.where(face_idx == 1, torch.full_like(x, x1 + r), x),
+        )
+        fy = torch.where(
+            face_idx == 2,
+            torch.full_like(y, y0 - r),
+            torch.where(face_idx == 3, torch.full_like(y, y1 + r), y),
+        )
+
+        in_wall = d2 < rr
+        outside_rect = d2 > eps
+        x = torch.where(in_wall, torch.where(outside_rect, rx, fx), x)
+        y = torch.where(in_wall, torch.where(outside_rect, ry, fy), y)
+
+    x = x.clamp(G.GEOM.lo, G.GEOM.hi)
+    y = y.clamp(G.GEOM.lo, G.GEOM.hi)
+    return torch.stack([x, y], dim=-1)
+
+
+def diff_rollout_pushout(
+    pos0: torch.Tensor,
+    actions: torch.Tensor,
+    speed: float = G.SPEED,
+) -> torch.Tensor:
+    """Roll out actions (..., T, 2) from pos0 (..., 2) via diff_step_pushout."""
+    cur = pos0.float()
+    traj = [cur]
+    for t in range(actions.shape[-2]):
+        cur = diff_step_pushout(cur, actions[..., t, :], speed=speed)
+        traj.append(cur)
+    return torch.stack(traj, dim=-2)
+
+
+def nn_dist2_fp32(
+    z: torch.Tensor,
+    ref_latents: torch.Tensor,
+    ref_norms: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute clamped fp32 squared Euclidean distances to reference latents."""
+    with tf32_matmul(False):
+        z_f = z.float()
+        ref_f = ref_latents.float()
+        z_norm2 = (z_f * z_f).sum(dim=-1, keepdim=True)
+        r_norm2 = (
+            (ref_f * ref_f).sum(dim=-1)
+            if ref_norms is None
+            else ref_norms.float()
+        )
+        dist2 = (z_norm2 + r_norm2 - 2.0 * (z_f @ ref_f.T)).clamp(min=0.0)
+    return dist2
+
+
+def soft_knn_cost(
+    z: torch.Tensor,
+    ref_latents: torch.Tensor,
+    ref_values: torch.Tensor,
+    tau: float = 8.0,
+    ref_norms: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute differentiable soft-kNN value cost and min squared distance."""
+    dist2 = nn_dist2_fp32(z, ref_latents, ref_norms=ref_norms)
+    weights = torch.softmax(-dist2 / float(tau), dim=-1)
+    cost = (weights * ref_values.float()).sum(dim=-1)
+    min_dist2 = dist2.min(dim=-1).values
+    return cost, min_dist2
+
+
+def build_steps_grid_2px(
+    goal_eff: np.ndarray,
+    device: torch.device | str,
+    speed: float = G.SPEED,
+    step: float = 2.0,
+) -> torch.Tensor:
+    """Precompute exact geodesic step counts on the full 92x92 2px lattice."""
+    xs = np.arange(G.GEOM.lo, G.GEOM.hi + 1e-9, float(step))
+    xx, yy = np.meshgrid(xs, xs, indexing='ij')
+    pts = np.c_[xx.ravel(), yy.ravel()]
+    vals = G.exact_steps_to_goal(pts, goal_eff, speed=speed)
+    grid = torch.as_tensor(
+        vals.reshape(len(xs), len(xs)), dtype=torch.float32, device=device
+    )
+    assert torch.isfinite(grid).all(), 'Non-finite entry in 2px steps grid.'
+    return grid
+
+
+def bilinear_2px_lookup(
+    grid_2d: torch.Tensor,
+    xy: torch.Tensor,
+    lo: float = G.GEOM.lo,
+    step: float = 2.0,
+) -> torch.Tensor:
+    """Pure-PyTorch 4-corner bilinear interpolation on a 2px lattice grid."""
+    nx, ny = grid_2d.shape
+    u = ((xy[..., 0].float() - lo) / float(step)).clamp(0.0, float(nx - 1))
+    v = ((xy[..., 1].float() - lo) / float(step)).clamp(0.0, float(ny - 1))
+    ix0 = torch.floor(u).long().clamp(0, nx - 2)
+    iy0 = torch.floor(v).long().clamp(0, ny - 2)
+    ix1 = ix0 + 1
+    iy1 = iy0 + 1
+    fx = u - ix0.to(u.dtype)
+    fy = v - iy0.to(v.dtype)
+    wx0 = 1.0 - fx
+    wy0 = 1.0 - fy
+    return (
+        wx0 * wy0 * grid_2d[ix0, iy0]
+        + fx * wy0 * grid_2d[ix1, iy0]
+        + wx0 * fy * grid_2d[ix0, iy1]
+        + fx * fy * grid_2d[ix1, iy1]
+    )
