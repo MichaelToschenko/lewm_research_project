@@ -244,6 +244,99 @@ def test_analyze_collect_layouts_and_empty_error(tmp_path: Path):
         analyze.collect_per_seed([empty], None, ks=[25])
 
 
+def test_analyze_search_auto_pgd_preflight_and_fallbacks(tmp_path: Path):
+    ep_ok = pd.DataFrame({'k': [25, 25], 'solved': [True, True]})
+    ep_half = pd.DataFrame({'k': [25, 25], 'solved': [True, False]})
+    s0 = tmp_path / 's0'
+    shared = tmp_path / 'shared_pgd'
+    for r in (1, 2, 3, 5, 6, 7):
+        d = s0 / f'row_{r}'
+        d.mkdir(parents=True)
+        (ep_ok if r in (3, 6) else ep_half).to_parquet(
+            d / 'episodes.parquet', index=False
+        )
+        fb = 12 if r == 5 else (3 if r == 7 else 0)
+        (d / 'summary.json').write_text(
+            json.dumps(
+                {
+                    'row': r,
+                    'search': 'pgd',
+                    'cem_fallbacks': 0,
+                    'pgd_fallbacks': fb,
+                }
+            )
+        )
+    for r in (4, 8):
+        d = shared / f'row_{r}'
+        d.mkdir(parents=True)
+        ep_ok.to_parquet(d / 'episodes.parquet', index=False)
+        (d / 'summary.json').write_text(
+            json.dumps(
+                {
+                    'row': r,
+                    'search': 'pgd',
+                    'cem_fallbacks': 0,
+                    'pgd_fallbacks': 0,
+                }
+            )
+        )
+
+    preflight_path = tmp_path / 'preflight_checks.json'
+    preflight_path.write_text(json.dumps({'status': 'pass', 'checks': 5}))
+
+    out_dir = tmp_path / 'report_pgd'
+    rc = analyze.main(
+        [
+            '--roots',
+            str(s0),
+            '--shared-root',
+            str(shared),
+            '--ks',
+            '25',
+            '--preflight-json',
+            str(preflight_path),
+            '--out-dir',
+            str(out_dir),
+        ]
+    )
+    assert rc == 0
+    nums = json.loads((out_dir / 'numbers.json').read_text())
+    assert nums['search'] == 'PGD'
+    for r in ('1', '2', '3', '4'):
+        assert nums['spec'][r]['search'] == 'PGD'
+    for r in ('5', '6', '7', '8'):
+        assert nums['spec'][r]['search'] == 'enumeration'
+    assert 'cost_given_pgd_lewm' in nums['conditional_effects_pp']
+    assert 'cost_given_pgd_sim' in nums['conditional_effects_pp']
+    assert nums['preflight'] == {'status': 'pass', 'checks': 5}
+    assert nums['fallbacks_by_seed']['0']['5'] == {
+        'cem_fallbacks': 0,
+        'pgd_fallbacks': 12,
+    }
+    assert nums['fallbacks_by_seed']['0']['7'] == {
+        'cem_fallbacks': 0,
+        'pgd_fallbacks': 3,
+    }
+
+    # Backwards compatibility: CSV-only defaults to CEM
+    out_csv = tmp_path / 'report_csv_default'
+    rc_csv = analyze.main(
+        [
+            '--per-seed-csv',
+            str(out_dir / 'per_seed.csv'),
+            '--ks',
+            '25',
+            '--out-dir',
+            str(out_csv),
+        ]
+    )
+    assert rc_csv == 0
+    nums_csv = json.loads((out_csv / 'numbers.json').read_text())
+    assert nums_csv['search'] == 'CEM'
+    assert nums_csv['spec']['1']['search'] == 'CEM'
+    assert 'cost_given_cem_lewm' in nums_csv['conditional_effects_pp']
+
+
 def test_eval_scaler_reference_1nn_and_streaming_grid(tmp_path: Path):
     import h5py
 

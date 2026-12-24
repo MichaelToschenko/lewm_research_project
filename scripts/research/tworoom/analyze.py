@@ -173,8 +173,103 @@ def collect_per_seed(
     )
 
 
-def summarize_table(per_seed: pd.DataFrame, ks: list[int]) -> dict:
+def _normalize_search(search: str) -> str:
+    norm = str(search).strip().lower()
+    if norm not in ('cem', 'pgd'):
+        raise ValueError(
+            f"Unsupported search method: {search!r} (expected 'cem' or 'pgd')"
+        )
+    return norm
+
+
+def build_spec(search: str = 'cem') -> dict[int, tuple[str, str, str]]:
+    """Build 8-row protocol specification for CEM or PGD base search."""
+    label = 'PGD' if _normalize_search(search) == 'pgd' else 'CEM'
+    return {
+        1: ('LeWM', 'latent', label),
+        2: ('simulator', 'latent', label),
+        3: ('LeWM', 'exact', label),
+        4: ('simulator', 'exact', label),
+        5: ('LeWM', 'latent', 'enumeration'),
+        6: ('simulator', 'latent', 'enumeration'),
+        7: ('LeWM', 'exact', 'enumeration'),
+        8: ('simulator', 'exact', 'enumeration'),
+    }
+
+
+def build_conditional(search: str = 'cem') -> dict[str, tuple[int, int]]:
+    """Build conditional effect row pairs for CEM or PGD base search."""
+    tag = _normalize_search(search)
+    return {
+        f'cost_given_{tag}_lewm': (3, 1),
+        f'cost_given_{tag}_sim': (4, 2),
+        'cost_given_enum_lewm': (7, 5),
+        'cost_given_enum_sim': (8, 6),
+        'search_given_latent_lewm': (5, 1),
+        'search_given_latent_sim': (6, 2),
+        'search_given_exact_lewm': (7, 3),
+        'search_given_exact_sim': (8, 4),
+    }
+
+
+def _collect_row_metadata(
+    roots: list[Path], shared_root: Path | None
+) -> tuple[str | None, dict[str, dict[str, dict[str, int]]]]:
+    """Inspect row summary.json files to detect search method and fallback counts."""
+    detected_searches: set[str] = set()
+    fallbacks_by_seed: dict[str, dict[str, dict[str, int]]] = {}
+    for root in roots:
+        seed = _seed_from_dir(root)
+        seed_key = str(seed)
+        for row in ROWS:
+            base = (
+                shared_root
+                if (shared_root and row in MODEL_FREE_ROWS)
+                else root
+            )
+            ep_path = _find_episodes(base, row)
+            if ep_path is None:
+                continue
+            summary_path = ep_path.parent / 'summary.json'
+            if not summary_path.is_file():
+                continue
+            data = json.loads(summary_path.read_text())
+            if not isinstance(data, dict):
+                continue
+            raw_search = data.get('search')
+            if isinstance(raw_search, str) and raw_search.strip().lower() in (
+                'cem',
+                'pgd',
+            ):
+                detected_searches.add(raw_search.strip().lower())
+            if row in (5, 7) and (
+                'cem_fallbacks' in data or 'pgd_fallbacks' in data
+            ):
+                fallbacks_by_seed.setdefault(seed_key, {})[str(row)] = {
+                    'cem_fallbacks': int(data.get('cem_fallbacks', 0)),
+                    'pgd_fallbacks': int(data.get('pgd_fallbacks', 0)),
+                }
+    if len(detected_searches) > 1:
+        raise ValueError(
+            f'Mixed search methods found in summary.json files: {sorted(detected_searches)}'
+        )
+    detected = next(iter(detected_searches), None)
+    return detected, fallbacks_by_seed
+
+
+def summarize_table(
+    per_seed: pd.DataFrame,
+    ks: list[int],
+    search: str = 'cem',
+    preflight: dict | None = None,
+    fallbacks_by_seed: dict[str, dict[str, dict[str, int]]] | None = None,
+) -> dict:
     """Compute 8-row means/CIs, Shapley contributions, and conditional effects."""
+    search_norm = _normalize_search(search)
+    search_label = 'PGD' if search_norm == 'pgd' else 'CEM'
+    spec_map = build_spec(search_norm)
+    cond_map = build_conditional(search_norm)
+
     seeds = sorted(int(s) for s in per_seed['seed'].unique())
     lookup = {
         (int(r.seed), int(r.row), int(r.k)): float(r.success_pct)
@@ -212,7 +307,7 @@ def summarize_table(per_seed: pd.DataFrame, ks: list[int]) -> dict:
             shapley[comp][str(k)] = student_ci(vals)
 
     conditional = {}
-    for name, (hi, lo) in CONDITIONAL.items():
+    for name, (hi, lo) in cond_map.items():
         conditional[name] = {}
         for k in ks:
             vals = [
@@ -233,19 +328,25 @@ def summarize_table(per_seed: pd.DataFrame, ks: list[int]) -> dict:
         for k in ks
     }
 
-    return {
+    result = {
+        'search': search_label,
         'seeds': seeds,
         'n_seeds': len(seeds),
         'ks': ks,
         'spec': {
             str(r): {'model': m, 'cost': c, 'search': s}
-            for r, (m, c, s) in SPEC.items()
+            for r, (m, c, s) in spec_map.items()
         },
         'main_table_success_pct': main_table,
         'contributions_pp': shapley,
         'conditional_effects_pp': conditional,
         'gap_row8_minus_row1_pp': gap,
     }
+    if fallbacks_by_seed:
+        result['fallbacks_by_seed'] = fallbacks_by_seed
+    if preflight is not None:
+        result['preflight'] = preflight
+    return result
 
 
 def format_markdown(summary: dict) -> str:
@@ -304,21 +405,53 @@ def main(argv: list[str] | None = None) -> int:
         '--ks', default='25,50,100,200', help='Comma-separated horizon offsets'
     )
     parser.add_argument(
+        '--search',
+        choices=('auto', 'cem', 'pgd'),
+        default='auto',
+        help='Base search method label (auto-detected from summary.json, defaults to cem)',
+    )
+    parser.add_argument(
+        '--preflight-json',
+        type=Path,
+        default=None,
+        help='Optional preflight verification JSON to embed in numbers.json',
+    )
+    parser.add_argument(
         '--out-dir', type=Path, required=True, help='Output directory'
     )
     args = parser.parse_args(argv)
 
     ks = [int(x) for x in args.ks.split(',') if x.strip()]
+    detected_search: str | None = None
+    fallbacks_by_seed: dict[str, dict[str, dict[str, int]]] = {}
     if args.per_seed_csv is not None:
         per_seed = pd.read_csv(args.per_seed_csv)
     elif args.roots:
         per_seed = collect_per_seed(args.roots, args.shared_root, ks)
+        detected_search, fallbacks_by_seed = _collect_row_metadata(
+            args.roots, args.shared_root
+        )
     else:
         parser.error('Provide either --per-seed-csv or --roots.')
 
+    if args.search == 'auto':
+        resolved_search = detected_search or 'cem'
+    else:
+        resolved_search = args.search
+
+    preflight_data = None
+    if args.preflight_json is not None:
+        preflight_data = json.loads(args.preflight_json.read_text())
+
     args.out_dir.mkdir(parents=True, exist_ok=True)
     per_seed.to_csv(args.out_dir / 'per_seed.csv', index=False)
-    summary = summarize_table(per_seed, ks)
+    summary = summarize_table(
+        per_seed,
+        ks,
+        search=resolved_search,
+        preflight=preflight_data,
+        fallbacks_by_seed=fallbacks_by_seed or None,
+    )
     (args.out_dir / 'numbers.json').write_text(
         json.dumps(summary, indent=2) + '\n'
     )
