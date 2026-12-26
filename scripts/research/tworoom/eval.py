@@ -79,6 +79,9 @@ class LeWMEvaluator:
         self.device = torch.device(resolved)
         self.ckpt_path = Path(ckpt_path).resolve()
         self.model = load_pretrained(str(ckpt_path)).to(self.device).eval()
+        self.is_fast_lewm = hasattr(
+            self.model, 'rollout_terminal'
+        ) and hasattr(self.model, 'predict_grid_leaves')
         self.scaler = scaler or ActionScaler()
         self.encode_batch = int(encode_batch)
         stats = dt.dataset_stats.ImageNet
@@ -121,6 +124,8 @@ class LeWMEvaluator:
         self, z0: torch.Tensor, blocks_norm: torch.Tensor
     ) -> torch.Tensor:
         """Roll out (B, H, 10) normalized blocks from z0 (D,) -> (B, H, D)."""
+        if self.is_fast_lewm:
+            return self.model.rollout_all(z0, blocks_norm)
         plans = torch.as_tensor(
             blocks_norm, dtype=torch.float32, device=self.device
         )
@@ -140,6 +145,8 @@ class LeWMEvaluator:
     def rollout_latents(
         self, z0: torch.Tensor, blocks_norm: torch.Tensor
     ) -> torch.Tensor:
+        if self.is_fast_lewm:
+            return self.model.rollout_terminal(z0, blocks_norm)
         return self.rollout_all(z0, blocks_norm)[:, -1]
 
     @torch.inference_mode()
@@ -242,32 +249,54 @@ def _plan_lewm_grid(
     blocks_norm = lm.scaler.env_to_norm(blocks_env, n_blocks=1)[:, 0]
     n_leaves = k**n_blocks
     cost_dtype = torch.float64 if use_exact_cost else torch.float32
-    leaf_costs = torch.empty(n_leaves, dtype=cost_dtype, device=lm.device)
-    step_parents = max(1, chunk_size // k)
 
-    with O.exact_conv(True), O.fast_attention_t1(True), O.tf32_matmul(False):
-        act_emb = lm.model.action_encoder(
-            torch.as_tensor(
-                blocks_norm, dtype=torch.float32, device=lm.device
-            )[:, None]
-        )
-        level = z0.to(dtype=torch.float32, device=lm.device).reshape(1, -1)
-        for depth in range(n_blocks):
-            n_cur = level.size(0)
-            is_last = depth == n_blocks - 1
-            nxt_parts = [] if not is_last else None
-            for i0 in range(0, n_cur, step_parents):
-                zb = level[i0 : i0 + step_parents]
-                m = zb.size(0)
-                zz = zb.repeat_interleave(k, dim=0)
-                aa = act_emb.repeat(m, 1, 1)
-                zn = lm.model.predict(zz[:, None], aa)[:, -1].float()
-                if is_last:
-                    leaf_costs[i0 * k : (i0 + m) * k] = leaf_cost_fn(zn)
-                else:
-                    nxt_parts.append(zn)
-            if not is_last:
-                level = torch.cat(nxt_parts, dim=0)
+    if getattr(lm, 'is_fast_lewm', False):
+        with (
+            O.exact_conv(True),
+            O.fast_attention_t1(True),
+            O.tf32_matmul(False),
+        ):
+            leaf_costs = lm.model.predict_grid_leaves(
+                z0=z0,
+                blocks_norm_17=torch.as_tensor(
+                    blocks_norm, dtype=torch.float32, device=lm.device
+                ),
+                leaf_cost_fn=leaf_cost_fn,
+                chunk_size=chunk_size,
+                n_blocks=n_blocks,
+                cost_dtype=cost_dtype,
+            )
+    else:
+        leaf_costs = torch.empty(n_leaves, dtype=cost_dtype, device=lm.device)
+        step_parents = max(1, chunk_size // k)
+
+        with (
+            O.exact_conv(True),
+            O.fast_attention_t1(True),
+            O.tf32_matmul(False),
+        ):
+            act_emb = lm.model.action_encoder(
+                torch.as_tensor(
+                    blocks_norm, dtype=torch.float32, device=lm.device
+                )[:, None]
+            )
+            level = z0.to(dtype=torch.float32, device=lm.device).reshape(1, -1)
+            for depth in range(n_blocks):
+                n_cur = level.size(0)
+                is_last = depth == n_blocks - 1
+                nxt_parts = [] if not is_last else None
+                for i0 in range(0, n_cur, step_parents):
+                    zb = level[i0 : i0 + step_parents]
+                    m = zb.size(0)
+                    zz = zb.repeat_interleave(k, dim=0)
+                    aa = act_emb.repeat(m, 1, 1)
+                    zn = lm.model.predict(zz[:, None], aa)[:, -1].float()
+                    if is_last:
+                        leaf_costs[i0 * k : (i0 + m) * k] = leaf_cost_fn(zn)
+                    else:
+                        nxt_parts.append(zn)
+                if not is_last:
+                    level = torch.cat(nxt_parts, dim=0)
 
     m_top = min(int(top_m), n_leaves)
     if use_exact_cost:
@@ -326,6 +355,11 @@ def _make_cem_cost_fn(
         if use_exact:
             z_end = lm.rollout_latents(z0, clipped)
             return steps_ref[ref.nearest_idx_tensor(z_end, exact=True)]
+        if getattr(lm, 'is_fast_lewm', False) and hasattr(
+            lm, 'goal_mse_exact'
+        ):
+            z_end = lm.rollout_latents(z0, clipped)[:, None, :]
+            return lm.goal_mse_exact(z0, z_end, z_goal)
         if hasattr(lm, 'goal_mse_exact'):
             preds = lm.rollout_all(z0, clipped)
             return lm.goal_mse_exact(z0, preds, z_goal)

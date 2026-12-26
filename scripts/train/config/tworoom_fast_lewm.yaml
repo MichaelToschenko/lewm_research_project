@@ -1,0 +1,143 @@
+output_model_name: fast_lewm_tworoom_s${seed}
+subdir: ${hydra:job.id}
+overwrite: false
+num_workers: 6
+splits_dir: benchmark/tworoom/splits
+split_seed: 3072
+seed: 0
+nominal_epochs: 10
+lr_max_steps: null
+img_size: 224
+patch_size: 14
+encoder_scale: tiny
+embed_dim: 192
+
+trainer:
+  max_epochs: 11
+  max_steps: 122860
+  devices: 1
+  accelerator: gpu
+  precision: bf16
+  gradient_clip_val: 1.0
+
+loader:
+  batch_size: 128
+  num_workers: ${num_workers}
+  drop_last: true
+  persistent_workers: true
+  prefetch_factor: 3
+  pin_memory: true
+  shuffle: true
+
+optimizer:
+  type: AdamW
+  lr: 5.0e-05
+  weight_decay: 0.001
+
+wm:
+  history_size: 1
+  action_frame_skip: 5
+  dense_supervision:
+    enabled: true
+    supervise_last_state_only: false
+    transition_sampling_strategy: max_adaptive
+    min_transitions: 1
+    max_transitions: 5
+
+model:
+  _target_: stable_worldmodel.wm.fast_lewm.FastLeWM
+  history_size: ${wm.history_size}
+  action_frame_skip: ${wm.action_frame_skip}
+  consistency_loss_weight: 0.0
+  encoder:
+    _target_: stable_pretraining.backbone.utils.vit_hf
+    size: ${encoder_scale}
+    patch_size: ${patch_size}
+    image_size: ${img_size}
+    pretrained: false
+    use_mask_token: false
+  predictor:
+    _target_: stable_worldmodel.wm.fast_lewm.module.ARPredictor
+    input_dim: ${embed_dim}
+    hidden_dim: ${embed_dim}
+    output_dim: ${embed_dim}
+    depth: 6
+    value_heads: 16
+    value_dim_head: 64
+    mlp_dim: 2048
+    dropout: 0.1
+    emb_dropout: 0.0
+    action_fusion_hidden_dim: 768
+    action_fusion_zero_init: true
+    token_processing: batch
+  action_encoder:
+    _target_: stable_worldmodel.wm.fast_lewm.module.Embedder
+    input_dim: ???
+    emb_dim: ${embed_dim}
+    use_positional_encoding: true
+    temporal_mixer_type: transformer
+    transformer_depth: 3
+    transformer_heads: 6
+    transformer_dim_head: 32
+    transformer_mlp_dim: 768
+    use_latent_condition: true
+    latent_dim: ${embed_dim}
+    action_base_dim: 2
+    action_frame_skip: ${wm.action_frame_skip}
+  projector:
+    _target_: stable_worldmodel.wm.fast_lewm.module.MLP
+    input_dim: ${embed_dim}
+    output_dim: ${embed_dim}
+    hidden_dim: 2048
+    norm_fn:
+      _target_: torch.nn.BatchNorm1d
+      _partial_: true
+  pred_proj:
+    _target_: stable_worldmodel.wm.fast_lewm.module.MLP
+    input_dim: ${embed_dim}
+    output_dim: ${embed_dim}
+    hidden_dim: 2048
+    norm_fn:
+      _target_: torch.nn.BatchNorm1d
+      _partial_: true
+
+loss:
+  sigreg:
+    weight: 0.09
+    kwargs:
+      knots: 17
+      num_proj: 1024
+
+wandb:
+  enabled: false
+  config:
+    project: fast-lewm-tworoom
+    name: ${output_model_name}
+    resume: allow
+    log_model: false
+
+trackio:
+  enabled: false
+  config:
+    project: lewm-tworoom
+    name: ${output_model_name}
+    group: tworoom-fast-lewm
+    server_url: null
+    embed: false
+    resume: allow
+    auto_log_gpu: false
+    auto_log_cpu: false
+    capture_console: false
+
+data:
+  dataset:
+    num_steps: 2
+    frameskip: 5
+    name: tworoom_final_s2p5.h5
+    keys_to_load:
+      - pixels
+      - action
+      - proprio
+    keys_to_cache:
+      - action
+      - proprio

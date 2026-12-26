@@ -1,5 +1,6 @@
 """Script to evaluate a World Model using MPC on a dataset of episodes."""
 
+import json
 import os
 
 os.environ['MUJOCO_GL'] = 'egl'
@@ -14,6 +15,7 @@ import torch
 from omegaconf import DictConfig, OmegaConf
 from sklearn import preprocessing
 from torchvision.transforms import v2 as transforms
+
 import stable_worldmodel as swm
 
 
@@ -61,6 +63,31 @@ def get_dataset(cfg, dataset_name):
         keys_to_cache=list(cfg.dataset.keys_to_cache),
     )
     return dataset
+
+
+def filter_heldout_split_mask(
+    valid_mask: np.ndarray,
+    dataset,
+    col_name: str,
+    results_path: Path,
+) -> np.ndarray:
+    """Restrict candidate evaluation starts to split.json['test'] when present."""
+    split_path = results_path / 'split.json'
+    if split_path.exists():
+        test_episodes = json.loads(split_path.read_text())['test']
+        valid_mask = valid_mask & np.isin(
+            dataset.get_col_data(col_name), test_episodes
+        )
+        print(
+            f'[eval] using held-out split: {len(test_episodes)} test episodes '
+            f'(from {split_path})'
+        )
+    else:
+        print(
+            f'[eval] no split.json next to the checkpoint ({split_path}); '
+            'starting states are drawn from the whole dataset'
+        )
+    return valid_mask
 
 
 @hydra.main(version_base=None, config_path='./config', config_name='pusht')
@@ -156,6 +183,9 @@ def run(cfg: DictConfig):
 
     # remove all the lines of dataset for which dataset['step_idx'] > max_start_per_row
     valid_mask = dataset.get_col_data('step_idx') <= max_start_per_row
+    valid_mask = filter_heldout_split_mask(
+        valid_mask, dataset, col_name, results_path
+    )
     valid_indices = np.nonzero(valid_mask)[0]
     print(valid_mask.sum(), 'valid starting points found for evaluation.')
 

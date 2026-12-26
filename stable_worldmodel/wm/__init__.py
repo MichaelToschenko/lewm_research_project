@@ -1,7 +1,8 @@
-from .loss import *  # noqa: F403
-from .utils import *  # noqa: F403
+from .fast_lewm import *
 
 # Baselines
-from .gcrl import *  # noqa: F403
-from .prejepa import *  # noqa: F403
-from .lewm import *  # noqa: F403
+from .gcrl import *
+from .lewm import *
+from .loss import *
+from .prejepa import *
+from .utils import *
