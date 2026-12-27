@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import time
 from collections import defaultdict
 from functools import partial
 from pathlib import Path
@@ -18,7 +19,7 @@ import torch
 import torch.distributed as dist
 from einops import rearrange
 from lightning.pytorch.callbacks import Callback
-from lightning.pytorch.loggers import Logger, WandbLogger
+from lightning.pytorch.loggers import CSVLogger, Logger, WandbLogger
 from omegaconf import OmegaConf, open_dict
 from stable_pretraining import data as dt
 from torchvision.transforms import v2
@@ -346,6 +347,70 @@ def resolve_disjoint_episodes(
     }
     (ckpt_dir / 'split.json').write_text(json.dumps(split_payload))
     return train_eps, val_eps
+
+
+class CkptCSVLogger(Logger):
+    """Offline CSV logger writing to <ckpt_dir>/csv_logs/version_0/metrics.csv.
+
+    Wraps Lightning's CSVLogger by composition so spt.Manager._inject_registry_logger
+    preserves it alongside RegistryLogger instead of stripping it.
+    """
+
+    def __init__(
+        self,
+        save_dir: str | Path,
+        name: str = 'csv_logs',
+        version: int | str = '0',
+        flush_logs_every_n_steps: int = 100,
+    ):
+        super().__init__()
+        norm_version: int | str = (
+            int(version)
+            if isinstance(version, str) and version.isdigit()
+            else version
+        )
+        self._csv = CSVLogger(
+            save_dir=str(save_dir),
+            name=name,
+            version=norm_version,
+            flush_logs_every_n_steps=flush_logs_every_n_steps,
+        )
+
+    @property
+    def name(self) -> str:
+        return self._csv.name
+
+    @property
+    def version(self) -> int | str:
+        return self._csv.version
+
+    @property
+    def root_dir(self) -> str:
+        return self._csv.root_dir
+
+    @property
+    def log_dir(self) -> str:
+        return self._csv.log_dir
+
+    @property
+    def save_dir(self) -> str:
+        return self._csv.save_dir
+
+    @property
+    def experiment(self):
+        return self._csv.experiment
+
+    def log_hyperparams(self, params) -> None:
+        self._csv.log_hyperparams(params)
+
+    def log_metrics(self, metrics, step: int | None = None) -> None:
+        self._csv.log_metrics(metrics, step=step)
+
+    def save(self) -> None:
+        self._csv.save()
+
+    def finalize(self, status: str) -> None:
+        self._csv.finalize(status)
 
 
 class TrackioLogger(Logger):
@@ -769,14 +834,17 @@ def run(cfg):
         optim=optimizers,
     )
 
-    loggers = []
+    csv_logger = CkptCSVLogger(
+        save_dir=str(ckpt_dir), name='csv_logs', version='0'
+    )
+    loggers: list[Logger] = [csv_logger]
     if cfg.wandb.enabled:
         loggers.append(WandbLogger(**cfg.wandb.config))
     if cfg.get('trackio', {}).get('enabled', False):
         loggers.append(TrackioLogger(cfg.trackio.config))
+    hparams_dict = OmegaConf.to_container(cfg, resolve=True)
     for lgr in loggers:
-        lgr.log_hyperparams(OmegaConf.to_container(cfg, resolve=True))
-    logger = loggers or False
+        lgr.log_hyperparams(hparams_dict)
 
     with open(ckpt_dir / 'config.yaml', 'w') as f:
         OmegaConf.save(cfg, f)
@@ -793,7 +861,7 @@ def run(cfg):
         **cfg.trainer,
         callbacks=[save_ckpt_callback],
         num_sanity_val_steps=1,
-        logger=logger,
+        logger=loggers,
         enable_checkpointing=True,
     )
 
@@ -804,7 +872,10 @@ def run(cfg):
         seed=int(cfg.seed),
         ckpt_path=None,
     )
+    t0_train = time.perf_counter()
     manager()
+    train_wall_time_sec = round(time.perf_counter() - t0_train, 2)
+    csv_logger.save()
 
     final = ckpt_dir / f'weights_epoch_{nominal_epochs}.pt'
     reached_target = (
@@ -819,6 +890,7 @@ def run(cfg):
             'epochs': int(nominal_epochs),
             'trainer_epochs': int(trainer.current_epoch),
             'global_step': int(trainer.global_step),
+            'train_wall_time_sec': train_wall_time_sec,
             'final_weights': final.name,
             'final_weights_sha256': hashlib.sha256(
                 final.read_bytes()

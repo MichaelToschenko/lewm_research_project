@@ -10,6 +10,8 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 import torch
 from stable_pretraining import data as dt
 
@@ -37,6 +39,61 @@ CEM_ELITES = 30
 CEM_ITERS = 10
 TOP_M = 256
 SEED_SALT = 20261203
+
+STEPS_SCHEMA = pa.schema(
+    [
+        ('task_id', pa.int64()),
+        ('start_id', pa.int64()),
+        ('k', pa.int64()),
+        ('row', pa.int64()),
+        ('t', pa.int64()),
+        ('planning_idx', pa.int64()),
+        ('x', pa.float32()),
+        ('y', pa.float32()),
+        ('goal_x', pa.float32()),
+        ('goal_y', pa.float32()),
+    ]
+)
+
+PLANNINGS_SCHEMA = pa.schema(
+    [
+        ('task_id', pa.int64()),
+        ('start_id', pa.int64()),
+        ('k', pa.int64()),
+        ('row', pa.int64()),
+        ('planning_idx', pa.int64()),
+        ('env_step_start', pa.int64()),
+        ('agent_x', pa.float32()),
+        ('agent_y', pa.float32()),
+        ('goal_x', pa.float32()),
+        ('goal_y', pa.float32()),
+        ('plan', pa.list_(pa.float32())),
+        ('planner_cost', pa.float64()),
+        ('pred_latent', pa.list_(pa.float32())),
+        ('pred_x', pa.float64()),
+        ('pred_y', pa.float64()),
+        ('nn_dist2', pa.float64()),
+        ('fallback_used', pa.bool_()),
+    ]
+)
+
+EPISODES_SCHEMA = pa.schema(
+    [
+        ('task_id', pa.int64()),
+        ('start_id', pa.int64()),
+        ('k', pa.int64()),
+        ('solved', pa.bool_()),
+        ('solved_step', pa.int64()),
+        ('n_plannings', pa.int64()),
+        ('final_x', pa.float64()),
+        ('final_y', pa.float64()),
+        ('cem_fallbacks', pa.int64()),
+        ('goal_x', pa.float32()),
+        ('goal_y', pa.float32()),
+        ('mean_nn_dist2', pa.float64()),
+        ('max_nn_dist2', pa.float64()),
+    ]
+)
 
 
 def _direction_blocks(n_dirs: int = 16) -> np.ndarray:
@@ -392,6 +449,44 @@ def _make_grid_cost_fns(
     return _leaf_lat, _exact_lat
 
 
+@torch.inference_mode()
+def _predict_terminal_diagnostics(
+    row: int,
+    plan: np.ndarray,
+    z0: torch.Tensor | None,
+    lm,
+    ref: Reference | None,
+    device: torch.device,
+) -> tuple[list[float], float, float, float]:
+    """Compute Section-7 terminal predicted latent and 2px 1-NN diagnostics."""
+    if row not in (1, 3, 5, 7) or lm is None or z0 is None:
+        return [], float('nan'), float('nan'), float('nan')
+
+    plan_norm = torch.as_tensor(
+        lm.scaler.env_to_norm(plan, n_blocks=N_BLOCKS),
+        dtype=torch.float32,
+        device=device,
+    )[None]
+    with O.exact_conv(True), O.fast_attention_t1(True), O.tf32_matmul(False):
+        z_end = lm.rollout_latents(z0, lm.scaler.clip_norm(plan_norm))
+    pred_latent = z_end[0].detach().float().cpu().tolist()
+
+    if row in (3, 7) and ref is not None:
+        idx = int(ref.nearest_idx_tensor(z_end, exact=True)[0].item())
+        pred_x = float(ref.nodes[idx, 0])
+        pred_y = float(ref.nodes[idx, 1])
+        nn_dist2 = float(
+            (z_end[0].float() - ref.latents[idx].float())
+            .pow(2)
+            .sum()
+            .clamp(min=0.0)
+            .item()
+        )
+        return pred_latent, pred_x, pred_y, nn_dist2
+
+    return pred_latent, float('nan'), float('nan'), float('nan')
+
+
 def _plan_step(
     row: int,
     cur: np.ndarray,
@@ -407,16 +502,24 @@ def _plan_step(
     renderer: GpuRenderer,
     gen: torch.Generator,
     device: torch.device,
-) -> tuple[np.ndarray, bool]:
+) -> tuple[np.ndarray, bool, float, list[float], float, float, float]:
     use_enum = row in (5, 6, 7, 8)
     use_sim = row in (2, 4, 6, 8)
     use_exact = row in (3, 4, 7, 8)
 
     if use_enum and use_sim:
-        plan, _ = _plan_sim_grid(
+        plan, planner_cost = _plan_sim_grid(
             cur, nodes, sim_node_costs, tie_costs=sim_tie_costs
         )
-        return plan, False
+        return (
+            plan,
+            False,
+            float(planner_cost),
+            [],
+            float('nan'),
+            float('nan'),
+            float('nan'),
+        )
 
     base_row = row - 4 if use_enum else row
     cost_fn = _make_cem_cost_fn(
@@ -424,18 +527,37 @@ def _plan_step(
     )
     mean_norm = _plan_cem_norm(cost_fn, gen, device)
     cem_env = np.clip(lm.scaler.norm_to_env(mean_norm), -1.0, 1.0)
-    if not use_enum:
-        return cem_env, False
-
     with O.exact_conv(True):
         cem_cost = float(cost_fn(mean_norm[None])[0].item())
-    leaf_fn, exact_fn = _make_grid_cost_fns(
-        use_exact, z0, z_goal, lm, ref, steps_ref, cost_fn
+
+    if not use_enum:
+        plan, planner_cost, used_fb = cem_env, cem_cost, False
+    else:
+        leaf_fn, exact_fn = _make_grid_cost_fns(
+            use_exact, z0, z_goal, lm, ref, steps_ref, cost_fn
+        )
+        plan, planner_cost, used_fb = _plan_lewm_grid(
+            lm,
+            z0,
+            leaf_fn,
+            exact_fn,
+            cem_env,
+            cem_cost,
+            use_exact_cost=use_exact,
+        )
+
+    pred_latent, pred_x, pred_y, nn_dist2 = _predict_terminal_diagnostics(
+        row, plan, z0, lm, ref, device
     )
-    plan, _, used_fb = _plan_lewm_grid(
-        lm, z0, leaf_fn, exact_fn, cem_env, cem_cost, use_exact_cost=use_exact
+    return (
+        plan,
+        used_fb,
+        float(planner_cost),
+        pred_latent,
+        pred_x,
+        pred_y,
+        nn_dist2,
     )
-    return plan, used_fb
 
 
 def _run_episode(
@@ -447,25 +569,52 @@ def _run_episode(
     frames_db,
     cem_seed: int,
     device: torch.device,
-) -> dict:
+) -> tuple[dict, list[dict], list[dict]]:
     start_xy = np.array([task.start_x, task.start_y], dtype=np.float32)
     goal_xy = np.array([task.goal_x, task.goal_y], dtype=np.float32)
     goal_eff = G.project_free(goal_xy)
     budget = int(2 * task.k)
     cur = start_xy.copy()
+    task_id = int(task.task_id)
+    start_id = int(task.start_id)
+    k_val = int(task.k)
+    row_val = int(row)
+    gx = float(goal_xy[0])
+    gy = float(goal_xy[1])
+
+    step_rows = [
+        {
+            'task_id': task_id,
+            'start_id': start_id,
+            'k': k_val,
+            'row': row_val,
+            't': 0,
+            'planning_idx': -1,
+            'x': float(cur[0]),
+            'y': float(cur[1]),
+            'goal_x': gx,
+            'goal_y': gy,
+        }
+    ]
+    plan_rows: list[dict] = []
 
     if float(np.linalg.norm(cur - goal_xy)) < G.SUCCESS_R:
-        return {
-            'task_id': int(task.task_id),
-            'start_id': int(task.start_id),
-            'k': int(task.k),
+        ep = {
+            'task_id': task_id,
+            'start_id': start_id,
+            'k': k_val,
             'solved': True,
             'solved_step': 0,
             'n_plannings': 0,
             'final_x': float(cur[0]),
             'final_y': float(cur[1]),
             'cem_fallbacks': 0,
+            'goal_x': gx,
+            'goal_y': gy,
+            'mean_nn_dist2': float('nan'),
+            'max_nn_dist2': float('nan'),
         }
+        return ep, step_rows, plan_rows
 
     use_enum = row in (5, 6, 7, 8)
     use_sim = row in (2, 4, 6, 8)
@@ -525,10 +674,22 @@ def _run_episode(
         else:
             z0 = None
 
+        cur_plan_idx = n_plans
+        env_step_start = step_idx
+        agent_x = float(cur[0])
+        agent_y = float(cur[1])
         gen = _planning_generator(
             cem_seed, task.task_id, task.k, n_plans, device
         )
-        plan, used_fb = _plan_step(
+        (
+            plan,
+            used_fb,
+            planner_cost,
+            pred_latent,
+            pred_x,
+            pred_y,
+            nn_dist2,
+        ) = _plan_step(
             row,
             cur,
             goal_eff,
@@ -544,6 +705,29 @@ def _run_episode(
             gen,
             device,
         )
+        plan_rows.append(
+            {
+                'task_id': task_id,
+                'start_id': start_id,
+                'k': k_val,
+                'row': row_val,
+                'planning_idx': int(cur_plan_idx),
+                'env_step_start': int(env_step_start),
+                'agent_x': agent_x,
+                'agent_y': agent_y,
+                'goal_x': gx,
+                'goal_y': gy,
+                'plan': np.asarray(plan, dtype=np.float32)
+                .reshape(-1)
+                .tolist(),
+                'planner_cost': float(planner_cost),
+                'pred_latent': pred_latent,
+                'pred_x': float(pred_x),
+                'pred_y': float(pred_y),
+                'nn_dist2': float(nn_dist2),
+                'fallback_used': bool(used_fb),
+            }
+        )
         n_fallbacks += int(used_fb)
         n_plans += 1
         for act in plan:
@@ -551,21 +735,48 @@ def _run_episode(
                 break
             cur = G.step_sim(cur[None], act[None], speed=G.SPEED)[0]
             step_idx += 1
+            step_rows.append(
+                {
+                    'task_id': task_id,
+                    'start_id': start_id,
+                    'k': k_val,
+                    'row': row_val,
+                    't': int(step_idx),
+                    'planning_idx': int(cur_plan_idx),
+                    'x': float(cur[0]),
+                    'y': float(cur[1]),
+                    'goal_x': gx,
+                    'goal_y': gy,
+                }
+            )
             if float(np.linalg.norm(cur - goal_xy)) < G.SUCCESS_R:
                 solved, solved_step = True, step_idx
                 break
 
-    return {
-        'task_id': int(task.task_id),
-        'start_id': int(task.start_id),
-        'k': int(task.k),
+    if ref is not None and row in (3, 7) and plan_rows:
+        nn_vals = [p['nn_dist2'] for p in plan_rows]
+        mean_nn = float(np.mean(nn_vals))
+        max_nn = float(np.max(nn_vals))
+    else:
+        mean_nn = float('nan')
+        max_nn = float('nan')
+
+    ep = {
+        'task_id': task_id,
+        'start_id': start_id,
+        'k': k_val,
         'solved': solved,
         'solved_step': solved_step,
         'n_plannings': n_plans,
         'final_x': float(cur[0]),
         'final_y': float(cur[1]),
         'cem_fallbacks': n_fallbacks,
+        'goal_x': gx,
+        'goal_y': gy,
+        'mean_nn_dist2': mean_nn,
+        'max_nn_dist2': max_nn,
     }
+    return ep, step_rows, plan_rows
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -658,8 +869,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.max_tasks is not None:
         tasks = tasks.head(args.max_tasks)
 
-    rows = [
-        _run_episode(
+    rows: list[dict] = []
+    all_steps: list[dict] = []
+    all_plannings: list[dict] = []
+    for t in tasks.itertuples(index=False):
+        ep, step_rows, plan_rows = _run_episode(
             args.row,
             t,
             eff_lm,
@@ -669,20 +883,30 @@ def main(argv: list[str] | None = None) -> int:
             args.cem_seed,
             device,
         )
-        for t in tasks.itertuples(index=False)
-    ]
+        rows.append(ep)
+        all_steps.extend(step_rows)
+        all_plannings.extend(plan_rows)
     if frames_db is not None:
         frames_db.close()
 
     out_row = args.out_dir / f'row_{args.row}'
     out_row.mkdir(parents=True, exist_ok=True)
-    df = pd.DataFrame(rows)
-    df.to_parquet(out_row / 'episodes.parquet', index=False)
+    episodes_table = pa.Table.from_pylist(rows, schema=EPISODES_SCHEMA)
+    pq.write_table(episodes_table, out_row / 'episodes.parquet')
+    df = episodes_table.to_pandas()
+
+    steps_table = pa.Table.from_pylist(all_steps, schema=STEPS_SCHEMA)
+    pq.write_table(steps_table, out_row / 'steps.parquet')
+
+    plannings_table = pa.Table.from_pylist(
+        all_plannings, schema=PLANNINGS_SCHEMA
+    )
+    pq.write_table(plannings_table, out_row / 'plannings.parquet')
 
     summary = {
         'row': args.row,
         'n_tasks': len(df),
-        'cem_fallbacks': int(df['cem_fallbacks'].sum()),
+        'cem_fallbacks': int(df['cem_fallbacks'].sum()) if len(df) else 0,
         'by_k': {
             str(int(k)): {
                 'n': len(g),

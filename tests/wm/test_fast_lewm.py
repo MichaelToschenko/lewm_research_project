@@ -12,8 +12,15 @@ import torch
 from omegaconf import OmegaConf
 from torch import nn
 
-from scripts.research.tworoom.eval import LeWMEvaluator, _plan_lewm_grid
+from scripts.research.tworoom.eval import (
+    EPISODES_SCHEMA,
+    PLANNINGS_SCHEMA,
+    STEPS_SCHEMA,
+    LeWMEvaluator,
+    _plan_lewm_grid,
+)
 from scripts.train.fast_lewm import (
+    CkptCSVLogger,
     FixedCoverageMaxTransitionsBatchSampler,
     FixedStartVariableTransitionsDataset,
     resolve_disjoint_episodes,
@@ -525,3 +532,318 @@ def test_eval_wm_filters_to_heldout_test_episodes_from_split_json(tmp_path):
     kept_eps = set(ep_col[filtered].tolist())
     assert kept_eps == {8, 9}
     assert int(filtered.sum()) == 10
+
+
+def test_eval_section7_trajectory_logging_model_and_simulator_rows(tmp_path):
+    """eval.main writes valid Section-7 episodes/steps/plannings parquets."""
+    import json
+
+    import pandas as pd
+    import pyarrow.parquet as pq
+
+    from scripts.research.tworoom import analyze
+    from scripts.research.tworoom import eval as tw_eval
+    from scripts.research.tworoom import geometry as G
+    from scripts.research.tworoom import oracles as O
+
+    cfg = OmegaConf.create(
+        {
+            '_target_': 'stable_worldmodel.wm.fast_lewm.FastLeWM',
+            'history_size': 1,
+            'action_frame_skip': 5,
+            'consistency_loss_weight': 0.0,
+            'encoder': {
+                '_target_': 'stable_pretraining.backbone.utils.vit_hf',
+                'size': 'tiny',
+                'patch_size': 14,
+                'image_size': 224,
+                'pretrained': False,
+                'use_mask_token': False,
+            },
+            'predictor': {
+                '_target_': 'stable_worldmodel.wm.fast_lewm.module.ARPredictor',
+                'input_dim': 192,
+                'hidden_dim': 192,
+                'output_dim': 192,
+                'depth': 1,
+                'value_heads': 4,
+                'value_dim_head': 16,
+                'mlp_dim': 64,
+                'dropout': 0.1,
+                'emb_dropout': 0.0,
+                'action_fusion_hidden_dim': 64,
+                'action_fusion_zero_init': False,
+                'token_processing': 'batch',
+            },
+            'action_encoder': {
+                '_target_': 'stable_worldmodel.wm.fast_lewm.module.Embedder',
+                'input_dim': 10,
+                'emb_dim': 192,
+                'use_positional_encoding': True,
+                'temporal_mixer_type': 'transformer',
+                'transformer_depth': 1,
+                'transformer_heads': 3,
+                'transformer_dim_head': 16,
+                'transformer_mlp_dim': 64,
+                'use_latent_condition': True,
+                'latent_dim': 192,
+                'action_base_dim': 2,
+                'action_frame_skip': 5,
+            },
+            'projector': {
+                '_target_': 'stable_worldmodel.wm.fast_lewm.module.MLP',
+                'input_dim': 192,
+                'output_dim': 192,
+                'hidden_dim': 64,
+                'norm_fn': {
+                    '_target_': 'torch.nn.BatchNorm1d',
+                    '_partial_': True,
+                },
+            },
+            'pred_proj': {
+                '_target_': 'stable_worldmodel.wm.fast_lewm.module.MLP',
+                'input_dim': 192,
+                'output_dim': 192,
+                'hidden_dim': 64,
+                'norm_fn': {
+                    '_target_': 'torch.nn.BatchNorm1d',
+                    '_partial_': True,
+                },
+            },
+        }
+    )
+    torch.manual_seed(0)
+    model = hydra.utils.instantiate(cfg).eval()
+    save_pretrained(
+        model,
+        run_name='sec7_fast_lewm',
+        config=cfg,
+        filename='weights_epoch_10.pt',
+        cache_dir=str(tmp_path),
+    )
+    ckpt_file = (
+        tmp_path / 'checkpoints' / 'sec7_fast_lewm' / 'weights_epoch_10.pt'
+    )
+
+    # Small synthetic 2px reference lattice matching ckpt_file
+    nodes = np.array(
+        [[40.0, 60.0], [60.0, 60.0], [90.0, 49.0], [150.0, 90.0]],
+        dtype=np.float64,
+    )
+    rng = np.random.default_rng(7)
+    latents = rng.normal(size=(len(nodes), 192)).astype(np.float32)
+    ref_path = tmp_path / 'ref_2px.npz'
+    O.Reference(
+        nodes,
+        latents,
+        device=torch.device('cpu'),
+        ckpt=str(ckpt_file.resolve()),
+    ).save(ref_path)
+
+    # Two tasks: task 0 requires planning (k=25, budget=50), task 1 already solved at t=0
+    tasks_df = pd.DataFrame(
+        [
+            {
+                'task_id': 0,
+                'start_id': 0,
+                'k': 25,
+                'start_x': 40.0,
+                'start_y': 60.0,
+                'goal_x': 150.0,
+                'goal_y': 90.0,
+            },
+            {
+                'task_id': 1,
+                'start_id': 0,
+                'k': 25,
+                'start_x': 40.0,
+                'start_y': 60.0,
+                'goal_x': 41.0,
+                'goal_y': 60.5,
+            },
+        ]
+    )
+    tasks_path = tmp_path / 'tasks.parquet'
+    tasks_df.to_parquet(tasks_path, index=False)
+
+    out_dir = tmp_path / 'eval_s0'
+    for row in (1, 3, 8):
+        argv = [
+            '--row',
+            str(row),
+            '--tasks',
+            str(tasks_path),
+            '--out-dir',
+            str(out_dir),
+            '--cem-seed',
+            '0',
+            '--device',
+            'cpu',
+        ]
+        if row in (1, 3):
+            argv += ['--ckpt', str(ckpt_file), '--ref', str(ref_path)]
+        assert tw_eval.main(argv) == 0
+
+        row_dir = out_dir / f'row_{row}'
+        ep_tbl = pq.read_table(row_dir / 'episodes.parquet')
+        st_tbl = pq.read_table(row_dir / 'steps.parquet')
+        pl_tbl = pq.read_table(row_dir / 'plannings.parquet')
+        summary = json.loads((row_dir / 'summary.json').read_text())
+
+        assert ep_tbl.schema.equals(EPISODES_SCHEMA)
+        assert st_tbl.schema.equals(STEPS_SCHEMA)
+        assert pl_tbl.schema.equals(PLANNINGS_SCHEMA)
+        assert summary['row'] == row
+        assert summary['n_tasks'] == 2
+
+        ep_df = ep_tbl.to_pandas()
+        st_df = st_tbl.to_pandas()
+        pl_df = pl_tbl.to_pandas()
+
+        # Verify exact step count and planning count per task
+        assert int(ep_df['n_plannings'].sum()) == len(pl_df)
+        for ep_row in ep_df.itertuples(index=False):
+            t_steps = st_df[st_df['task_id'] == ep_row.task_id]
+            t_plans = pl_df[pl_df['task_id'] == ep_row.task_id]
+            assert len(t_plans) == ep_row.n_plannings
+            assert int(t_steps.iloc[0]['t']) == 0
+            assert int(t_steps.iloc[0]['planning_idx']) == -1
+            expected_exec = (
+                int(ep_row.solved_step) if ep_row.solved else int(2 * ep_row.k)
+            )
+            assert len(t_steps) == 1 + expected_exec
+            assert np.isclose(t_steps.iloc[-1]['x'], ep_row.final_x, atol=1e-5)
+            assert np.isclose(t_steps.iloc[-1]['y'], ep_row.final_y, atol=1e-5)
+
+        # Verify plannings.parquet columns for model vs simulator rows
+        assert len(pl_df) >= 1
+        for p_row in pl_df.itertuples(index=False):
+            assert len(p_row.plan) == 50
+            assert np.max(np.abs(p_row.plan)) <= 1.0 + 1e-6
+            assert np.isfinite(p_row.planner_cost)
+            if row in (1, 3):
+                assert len(p_row.pred_latent) == 192
+                assert np.all(np.isfinite(p_row.pred_latent))
+            else:
+                assert len(p_row.pred_latent) == 0
+            if row == 3:
+                assert np.isfinite(p_row.pred_x) and np.isfinite(p_row.pred_y)
+                assert np.isfinite(p_row.nn_dist2) and p_row.nn_dist2 >= 0.0
+            else:
+                assert np.isnan(p_row.pred_x) and np.isnan(p_row.pred_y)
+                assert np.isnan(p_row.nn_dist2)
+
+        ep0 = ep_df[ep_df['task_id'] == 0].iloc[0]
+        ep1 = ep_df[ep_df['task_id'] == 1].iloc[0]
+        assert bool(ep1['solved']) and int(ep1['solved_step']) == 0
+        assert np.isnan(ep1['mean_nn_dist2']) and np.isnan(ep1['max_nn_dist2'])
+        if row == 3:
+            assert (
+                np.isfinite(ep0['mean_nn_dist2'])
+                and ep0['mean_nn_dist2'] >= 0.0
+            )
+            assert (
+                np.isfinite(ep0['max_nn_dist2'])
+                and ep0['max_nn_dist2'] >= ep0['mean_nn_dist2']
+            )
+        else:
+            assert np.isnan(ep0['mean_nn_dist2'])
+            assert np.isnan(ep0['max_nn_dist2'])
+
+        # Bit-exact trajectory check: replaying logged plans reproduces final_x/y
+        p0 = pl_df[pl_df['task_id'] == 0].sort_values('planning_idx')
+        cur = np.array([40.0, 60.0], dtype=np.float32)
+        goal_xy = np.array([150.0, 90.0], dtype=np.float32)
+        step_i = 0
+        for p_row in p0.itertuples(index=False):
+            acts = np.asarray(p_row.plan, dtype=np.float32).reshape(25, 2)
+            for act in acts:
+                if step_i >= 50:
+                    break
+                cur = G.step_sim(cur[None], act[None], speed=G.SPEED)[0]
+                step_i += 1
+                if float(np.linalg.norm(cur - goal_xy)) < G.SUCCESS_R:
+                    break
+            if float(np.linalg.norm(cur - goal_xy)) < G.SUCCESS_R:
+                break
+        assert float(cur[0]) == float(ep0['final_x'])
+        assert float(cur[1]) == float(ep0['final_y'])
+
+    # Verify analyze.py remains 100% compatible with upgraded episodes.parquet
+    per_seed = analyze.collect_per_seed([out_dir], None, ks=[25])
+    assert sorted(per_seed['row'].tolist()) == [1, 3, 8]
+
+
+def test_ckpt_csv_logger_survives_spt_manager_offline(tmp_path):
+    """CkptCSVLogger writes <ckpt_dir>/csv_logs/version_0/metrics.csv offline."""
+    import lightning as pl
+    import pandas as pd
+    import stable_pretraining as spt
+
+    class _ToyModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = nn.Linear(4, 2)
+
+    def _toy_forward(self, batch, stage):
+        out = self.model.w(batch['x'])
+        loss = out.pow(2).mean()
+        self.log(
+            f'{stage}/loss',
+            loss.detach(),
+            on_step=True,
+            on_epoch=True,
+            batch_size=int(batch['x'].size(0)),
+        )
+        return {'loss': loss}
+
+    xs = [{'x': torch.randn(4)} for _ in range(8)]
+    train_loader = torch.utils.data.DataLoader(xs, batch_size=4)
+    val_loader = torch.utils.data.DataLoader(xs[:4], batch_size=4)
+
+    ckpt_dir = tmp_path / 'ckpt_run'
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    csv_logger = CkptCSVLogger(
+        save_dir=str(ckpt_dir), name='csv_logs', version='0'
+    )
+    csv_logger.log_hyperparams({'seed': 0, 'lr': 1e-3})
+
+    module = spt.Module(
+        model=_ToyModel(),
+        forward=_toy_forward,
+        optim={
+            'opt': {
+                'modules': 'model',
+                'optimizer': {'type': 'AdamW', 'lr': 1e-3},
+            }
+        },
+    )
+    trainer = pl.Trainer(
+        max_epochs=1,
+        accelerator='cpu',
+        devices=1,
+        logger=[csv_logger],
+        enable_checkpointing=False,
+        enable_progress_bar=False,
+        enable_model_summary=False,
+        log_every_n_steps=1,
+        num_sanity_val_steps=0,
+        default_root_dir=str(tmp_path / 'spt_root'),
+    )
+    manager = spt.Manager(
+        trainer=trainer,
+        module=module,
+        data=spt.data.DataModule(train=train_loader, val=val_loader),
+        seed=0,
+        ckpt_path=None,
+    )
+    manager()
+    csv_logger.save()
+
+    metrics_file = ckpt_dir / 'csv_logs' / 'version_0' / 'metrics.csv'
+    hparams_file = ckpt_dir / 'csv_logs' / 'version_0' / 'hparams.yaml'
+    assert metrics_file.exists()
+    assert hparams_file.exists()
+    df = pd.read_csv(metrics_file)
+    assert len(df) >= 2
+    assert any('loss' in c for c in df.columns)
