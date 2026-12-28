@@ -30,14 +30,15 @@ def flat_goal_encode(model: Dynamics, info_dict: dict) -> torch.Tensor:
     goal = {k: v[:, 0] for k, v in info_dict.items() if torch.is_tensor(v)}
     goal['pixels'] = goal['goal']
 
-    for k in info_dict:
+    for k in list(goal):
         if k.startswith('goal_'):
             goal[k[len('goal_') :]] = goal.pop(k)
 
-    goal.pop('action')
+    goal.pop('action', None)
     goal.pop('action_history', None)  # past blocks are context, not goal
-    goal = model.encode(goal)
-    return goal['emb']
+    with torch.no_grad():
+        goal = model.encode(goal)
+    return goal['emb'].detach()
 
 
 def split_goal_encode(model: Dynamics, info_dict: dict) -> torch.Tensor:
@@ -67,20 +68,21 @@ def split_goal_encode(model: Dynamics, info_dict: dict) -> torch.Tensor:
 
     # ``pixels_key``/``prefix`` make encode read the goal-side inputs
     # (``goal``, ``goal_<key>``) and write to the ``*_goal_emb`` namespace.
-    goal = model.encode(
-        goal,
-        target='goal_emb',
-        pixels_key='goal',
-        prefix='goal_',
-        emb_keys=emb_keys,
-    )
+    with torch.no_grad():
+        goal = model.encode(
+            goal,
+            target='goal_emb',
+            pixels_key='goal',
+            prefix='goal_',
+            emb_keys=emb_keys,
+        )
 
     for key in (
         'goal_emb',
         'pixels_goal_emb',
         *(f'{k}_goal_emb' for k in emb_keys),
     ):
-        info_dict[key] = goal[key]
+        info_dict[key] = goal[key].detach()
 
     return info_dict['goal_emb']
 
@@ -151,7 +153,10 @@ class ShootingCostEvaluator(torch.nn.Module):
         on separate ``info_dict`` copies, so each must encode + roll out itself.
         """
         if self.encode_goal is not None and 'goal_emb' not in info_dict:
-            info_dict['goal_emb'] = self.encode_goal(self.model, info_dict)
+            with torch.no_grad():
+                info_dict['goal_emb'] = self.encode_goal(
+                    self.model, info_dict
+                ).detach()
 
         info_dict = self.model.rollout(info_dict, action_candidates)
         info_dict['action_candidates'] = action_candidates

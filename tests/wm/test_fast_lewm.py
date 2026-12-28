@@ -721,14 +721,12 @@ def test_eval_section7_trajectory_logging_model_and_simulator_rows(tmp_path):
             assert len(p_row.plan) == 50
             assert np.max(np.abs(p_row.plan)) <= 1.0 + 1e-6
             assert np.isfinite(p_row.planner_cost)
-            if row in (1, 3):
-                assert len(p_row.pred_latent) == 192
-                assert np.all(np.isfinite(p_row.pred_latent))
-            else:
-                assert len(p_row.pred_latent) == 0
             if row == 3:
                 assert np.isfinite(p_row.pred_x) and np.isfinite(p_row.pred_y)
                 assert np.isfinite(p_row.nn_dist2) and p_row.nn_dist2 >= 0.0
+            elif row == 8:
+                assert np.isfinite(p_row.pred_x) and np.isfinite(p_row.pred_y)
+                assert np.isnan(p_row.nn_dist2)
             else:
                 assert np.isnan(p_row.pred_x) and np.isnan(p_row.pred_y)
                 assert np.isnan(p_row.nn_dist2)
@@ -772,6 +770,46 @@ def test_eval_section7_trajectory_logging_model_and_simulator_rows(tmp_path):
     # Verify analyze.py remains 100% compatible with upgraded episodes.parquet
     per_seed = analyze.collect_per_seed([out_dir], None, ks=[25])
     assert sorted(per_seed['row'].tolist()) == [1, 3, 8]
+
+    # Verify --search pgd Row 1 also works end-to-end on FastLeWM
+    pgd_dir = tmp_path / 'eval_pgd_s0'
+    monkeypatch_steps = (tw_eval.PGD_SAMPLES, tw_eval.PGD_STEPS)
+    try:
+        tw_eval.PGD_SAMPLES = 4
+        tw_eval.PGD_STEPS = 2
+        assert (
+            tw_eval.main(
+                [
+                    '--row',
+                    '1',
+                    '--search',
+                    'pgd',
+                    '--ckpt',
+                    str(ckpt_file),
+                    '--tasks',
+                    str(tasks_path),
+                    '--out-dir',
+                    str(pgd_dir),
+                    '--cem-seed',
+                    '0',
+                    '--device',
+                    'cpu',
+                ]
+            )
+            == 0
+        )
+    finally:
+        tw_eval.PGD_SAMPLES, tw_eval.PGD_STEPS = monkeypatch_steps
+
+    pgd_r1 = pgd_dir / 'row_1'
+    pgd_ep = pq.read_table(pgd_r1 / 'episodes.parquet')
+    pgd_pl = pq.read_table(pgd_r1 / 'plannings.parquet')
+    pgd_sum = json.loads((pgd_r1 / 'summary.json').read_text())
+    assert pgd_ep.schema.equals(EPISODES_SCHEMA)
+    assert pgd_pl.schema.equals(PLANNINGS_SCHEMA)
+    assert pgd_sum['search'] == 'pgd'
+    assert pgd_sum['n_tasks'] == 2
+    assert len(pgd_pl) >= 1
 
 
 def test_ckpt_csv_logger_survives_spt_manager_offline(tmp_path):

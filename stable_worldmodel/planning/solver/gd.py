@@ -1,7 +1,9 @@
 """Gradient-based solver for model-based planning."""
 
 import logging
+import math
 import time
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import gymnasium as gym
@@ -9,9 +11,9 @@ import numpy as np
 import torch
 from gymnasium.spaces import Box
 
-from .utils import prepare_init_action
 from .callbacks import Callback
 from .solver import Costable
+from .utils import prepare_init_action
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +54,16 @@ class GradientSolver(torch.nn.Module):
         optimizer_kwargs: dict | None = None,
         grad_clip: float | None = None,
         callbacks: list[Callback] | None = None,
+        action_bounds: tuple[
+            torch.Tensor | np.ndarray | list[float],
+            torch.Tensor | np.ndarray | list[float],
+        ]
+        | None = None,
+        lr_schedule: Callable[[int, int], float]
+        | dict[str, Any]
+        | None = None,
+        best_iterate: bool = False,
+        return_candidates: bool = False,
     ) -> None:
         super().__init__()
         self.cost = cost
@@ -69,6 +81,10 @@ class GradientSolver(torch.nn.Module):
         )
         self.grad_clip = grad_clip
         self.callbacks = list(callbacks) if callbacks else []
+        self.action_bounds = action_bounds
+        self.lr_schedule = lr_schedule
+        self.best_iterate = bool(best_iterate)
+        self.return_candidates = bool(return_candidates)
 
         try:
             self._dtype = next(cost.parameters()).dtype
@@ -87,7 +103,11 @@ class GradientSolver(torch.nn.Module):
         self._action_space = action_space
         self._n_envs = n_envs
         self._config = config
-        self._action_dim = int(np.prod(action_space.shape[1:]))
+        self._action_dim = (
+            int(action_space.shape[0])
+            if len(action_space.shape) == 1
+            else int(np.prod(action_space.shape[1:]))
+        )
         self._configured = True
 
         if not isinstance(action_space, Box):
@@ -118,74 +138,154 @@ class GradientSolver(torch.nn.Module):
         """Make solver callable, forwarding to solve()."""
         return self.solve(*args, **kwargs)
 
+    def _bounds_tensors(self) -> tuple[torch.Tensor, torch.Tensor]:
+        assert self.action_bounds is not None
+        low, high = self.action_bounds
+        low_t = torch.as_tensor(low, device=self.device, dtype=self.dtype)
+        high_t = torch.as_tensor(high, device=self.device, dtype=self.dtype)
+        return low_t, high_t
+
+    def _resolve_lr(self, step: int, base_lr: float) -> float:
+        if self.lr_schedule is None:
+            return base_lr
+        if isinstance(self.lr_schedule, dict):
+            sched_type = self.lr_schedule.get('type')
+            if sched_type != 'cosine':
+                raise ValueError(
+                    f'Unsupported lr_schedule type: {sched_type!r}'
+                )
+            eta_min = float(self.lr_schedule['eta_min'])
+            denom = max(1, self.n_steps - 1)
+            return eta_min + 0.5 * (base_lr - eta_min) * (
+                1.0 + math.cos(math.pi * step / denom)
+            )
+        if callable(self.lr_schedule):
+            return float(self.lr_schedule(step, self.n_steps))
+        raise TypeError(f'Unsupported lr_schedule: {type(self.lr_schedule)}')
+
     def init_action(
-        self, n_envs: int, actions: torch.Tensor | None = None
+        self,
+        n_envs: int,
+        actions: torch.Tensor | None = None,
+        generator: torch.Generator | None = None,
     ) -> None:
         """Initialize the action tensor for optimization."""
-        if actions is None:
-            actions = torch.zeros(
-                (n_envs, 0, self.action_dim), dtype=self.dtype
+        gen = generator if generator is not None else self.torch_gen
+
+        if actions is not None and actions.ndim == 4:
+            assert actions.shape[0] == n_envs, (
+                f'actions batch size {actions.shape[0]} != n_envs {n_envs}'
             )
-
-        # fill remaining action
-        remaining = self.horizon - actions.shape[1]
-
-        if remaining > 0:
-            new_actions = torch.zeros(
-                n_envs,
-                remaining,
-                self.action_dim,
-                dtype=self.dtype,
-                device=actions.device,
+            assert actions.shape[1] == self.num_samples, (
+                f'actions num_samples {actions.shape[1]} != {self.num_samples}'
             )
-            actions = torch.cat([actions, new_actions], dim=1)
-
-        actions = actions.to(self.device)
-        actions = actions.unsqueeze(1).repeat_interleave(
-            self.num_samples, dim=1
-        )  # add sample dim
-        actions[:, 1:] += (
-            torch.randn(
-                actions[:, 1:].shape,
-                generator=self.torch_gen,
-                device=self.device,
-                dtype=self.dtype,
+            assert actions.shape[3] == self.action_dim, (
+                f'actions action_dim {actions.shape[3]} != {self.action_dim}'
             )
-            * self.var_scale
-        )  # add small noise to all samples except the first one
+            remaining = self.horizon - actions.shape[2]
+            if remaining > 0:
+                pad = torch.zeros(
+                    n_envs,
+                    self.num_samples,
+                    remaining,
+                    self.action_dim,
+                    dtype=actions.dtype,
+                    device=actions.device,
+                )
+                actions = torch.cat([actions, pad], dim=2)
+            actions = actions.to(device=self.device, dtype=self.dtype)
+        else:
+            if actions is None:
+                actions = torch.zeros(
+                    (n_envs, 0, self.action_dim), dtype=self.dtype
+                )
 
-        # reset actions — re-register when shape differs (batch size may vary across calls)
+            # fill remaining action
+            remaining = self.horizon - actions.shape[1]
+
+            if remaining > 0:
+                new_actions = torch.zeros(
+                    n_envs,
+                    remaining,
+                    self.action_dim,
+                    dtype=self.dtype,
+                    device=actions.device,
+                )
+                actions = torch.cat([actions, new_actions], dim=1)
+
+            actions = actions.to(self.device)
+            actions = actions.unsqueeze(1).repeat_interleave(
+                self.num_samples, dim=1
+            )  # add sample dim
+            actions[:, 1:] += (
+                torch.randn(
+                    actions[:, 1:].shape,
+                    generator=gen,
+                    device=self.device,
+                    dtype=self.dtype,
+                )
+                * self.var_scale
+            )  # add small noise to all samples except the first one
+
+        if self.action_bounds is not None:
+            low_t, high_t = self._bounds_tensors()
+            with torch.no_grad():
+                actions = actions.clamp(low_t, high_t)
+
+        # reset actions - re-register when shape differs (batch size may vary across calls)
         if hasattr(self, 'init') and self.init.shape == actions.shape:
-            self.init.copy_(actions)
+            with torch.no_grad():
+                self.init.copy_(actions)
         else:
             if 'init' in self._parameters:
                 del self._parameters['init']
             self.register_parameter('init', torch.nn.Parameter(actions))
 
     def solve(
-        self, info_dict: dict, init_action: torch.Tensor | None = None
+        self,
+        info_dict: dict,
+        init_action: torch.Tensor | None = None,
+        generator: torch.Generator | None = None,
+        seed_seq: np.random.SeedSequence | Sequence[int] | None = None,
     ) -> dict:
         """Solve the planning problem using gradient descent."""
         start_time = time.time()
-        outputs = {
+        outputs: dict[str, Any] = {
             'costs': [],  # Final cost of the selected sequence, per env
             'actions': None,
         }
+
+        if generator is not None:
+            gen = generator
+        elif seed_seq is not None:
+            ss = (
+                seed_seq
+                if isinstance(seed_seq, np.random.SeedSequence)
+                else np.random.SeedSequence(list(seed_seq))
+            )
+            gen = torch.Generator(device=self.device).manual_seed(
+                int(ss.generate_state(1, dtype=np.uint32)[0])
+            )
+        else:
+            gen = self.torch_gen
 
         # Batch size is taken from info_dict so callers can solve for a subset of envs
         total_envs = len(next(iter(info_dict.values())))
 
         with torch.no_grad():
-            init_action = prepare_init_action(
-                self.cost,
-                info_dict,
-                init_action,
-                self.horizon,
-                n_envs=total_envs,
-                action_dim=self.action_dim,
-                device=self.device,
-            )
-            self.init_action(total_envs, init_action)
+            if init_action is not None and init_action.ndim == 4:
+                self.init_action(total_envs, init_action, generator=gen)
+            else:
+                init_action = prepare_init_action(
+                    self.cost,
+                    info_dict,
+                    init_action,
+                    self.horizon,
+                    n_envs=total_envs,
+                    action_dim=self.action_dim,
+                    device=self.device,
+                )
+                self.init_action(total_envs, init_action, generator=gen)
 
         for cb in self.callbacks:
             cb.reset()
@@ -197,6 +297,8 @@ class GradientSolver(torch.nn.Module):
 
         # Lists to hold results from each batch to be concatenated later
         batch_top_actions_list = []
+        batch_candidates_list = []
+        batch_candidate_costs_list = []
 
         # --- Outer Loop: Iterate over batches ---
         for start_idx in range(0, total_envs, batch_size):
@@ -208,6 +310,18 @@ class GradientSolver(torch.nn.Module):
 
             # We initialize the optimizer class passed in __init__ with the kwargs
             optim = self.optimizer_cls([batch_init], **self.optimizer_kwargs)
+            base_lrs = [float(pg['lr']) for pg in optim.param_groups]
+
+            best_costs = None
+            best_actions = None
+            if self.best_iterate:
+                best_costs = torch.full(
+                    (current_bs, self.num_samples),
+                    float('inf'),
+                    device=self.device,
+                    dtype=torch.float32,
+                )
+                best_actions = batch_init.detach().clone()
 
             expanded_infos = {}
             for k, v in info_dict.items():
@@ -252,6 +366,22 @@ class GradientSolver(torch.nn.Module):
                     'Cost must requires_grad for GD solver.'
                 )
 
+                if self.best_iterate:
+                    with torch.no_grad():
+                        assert best_costs is not None
+                        assert best_actions is not None
+                        if best_costs.dtype != costs.dtype:
+                            best_costs = best_costs.to(dtype=costs.dtype)
+                        improved = torch.isfinite(costs) & (costs < best_costs)
+                        best_costs = torch.where(
+                            improved, costs.detach(), best_costs
+                        )
+                        best_actions = torch.where(
+                            improved[..., None, None],
+                            batch_init.detach(),
+                            best_actions,
+                        )
+
                 cost = costs.sum()  # Sum cost for this batch
                 cost.backward()
 
@@ -263,23 +393,43 @@ class GradientSolver(torch.nn.Module):
                         costs=costs,
                     )
 
-                if self.grad_clip is not None:
-                    torch.nn.utils.clip_grad_norm_(batch_init, self.grad_clip)
+                if batch_init.grad is not None:
+                    batch_init.grad.nan_to_num_(
+                        nan=0.0, posinf=0.0, neginf=0.0
+                    )
+                    if self.grad_clip is not None:
+                        norms = torch.linalg.vector_norm(
+                            batch_init.grad, dim=(-2, -1), keepdim=True
+                        )
+                        scale = torch.clamp(
+                            self.grad_clip / norms.clamp(min=1e-12), max=1.0
+                        )
+                        batch_init.grad.mul_(scale)
+
+                if self.lr_schedule is not None:
+                    for pg, base_lr in zip(optim.param_groups, base_lrs):
+                        pg['lr'] = self._resolve_lr(step, base_lr)
 
                 optim.step()
                 optim.zero_grad(set_to_none=True)
 
                 # Add noise
                 if self.action_noise > 0:
-                    batch_init.data += (
-                        torch.randn(
-                            batch_init.shape,
-                            generator=self.torch_gen,
-                            device=self.device,
-                            dtype=self.dtype,
+                    with torch.no_grad():
+                        batch_init.add_(
+                            torch.randn(
+                                batch_init.shape,
+                                generator=gen,
+                                device=self.device,
+                                dtype=self.dtype,
+                            )
+                            * self.action_noise
                         )
-                        * self.action_noise
-                    )
+
+                if self.action_bounds is not None:
+                    low_t, high_t = self._bounds_tensors()
+                    with torch.no_grad():
+                        batch_init.clamp_(low_t, high_t)
 
             # Update the global self.init with the optimized batch values
             # and evaluate the final candidates (the in-loop costs predate
@@ -287,20 +437,43 @@ class GradientSolver(torch.nn.Module):
             with torch.no_grad():
                 self.init[start_idx:end_idx] = batch_init
                 final_costs = self.cost.get_cost(expanded_infos, batch_init)
+                if self.best_iterate:
+                    assert best_costs is not None
+                    assert best_actions is not None
+                    if best_costs.dtype != final_costs.dtype:
+                        best_costs = best_costs.to(dtype=final_costs.dtype)
+                    improved = torch.isfinite(final_costs) & (
+                        final_costs < best_costs
+                    )
+                    sel_costs = torch.where(improved, final_costs, best_costs)
+                    sel_actions = torch.where(
+                        improved[..., None, None], batch_init, best_actions
+                    )
+                else:
+                    sel_costs = final_costs
+                    sel_actions = batch_init
 
-            top_idx = torch.argsort(final_costs, dim=1)[:, 0]
-            batch_indices = torch.arange(current_bs)
+            batch_indices = torch.arange(current_bs, device=self.device)
+            top_idx = torch.argmin(sel_costs, dim=1)
 
-            top_actions_batch = batch_init[batch_indices, top_idx]
+            top_actions_batch = sel_actions[batch_indices, top_idx]
             batch_top_actions_list.append(top_actions_batch.detach().cpu())
 
             # Store the cost of the selected sequence for logging
             outputs['costs'].extend(
-                final_costs[batch_indices, top_idx].cpu().tolist()
+                sel_costs[batch_indices, top_idx].cpu().tolist()
             )
+            if self.return_candidates:
+                batch_candidates_list.append(sel_actions.detach().cpu())
+                batch_candidate_costs_list.append(sel_costs.detach().cpu())
 
         # Concatenate all batch results
         outputs['actions'] = torch.cat(batch_top_actions_list, dim=0)
+        if self.return_candidates:
+            outputs['candidates'] = torch.cat(batch_candidates_list, dim=0)
+            outputs['candidate_costs'] = torch.cat(
+                batch_candidate_costs_list, dim=0
+            )
 
         if self.callbacks:
             outputs['callbacks'] = {}
@@ -309,7 +482,7 @@ class GradientSolver(torch.nn.Module):
                 outputs['callbacks'][cb.output_key] = cb.history
 
         end_time = time.time()
-        print(
+        logger.debug(
             f'GradientSolver.solve completed in {end_time - start_time:.4f} seconds.'
         )
 

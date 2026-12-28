@@ -201,7 +201,11 @@ class FastLeWM(nn.Module):
         """Roll out (B, H, action_dim) normalized blocks -> (B, H, D) fp32."""
         param_dtype = next(self.predictor.parameters()).dtype
         device = next(self.predictor.parameters()).device
-        plans = torch.as_tensor(blocks_norm, dtype=param_dtype, device=device)
+        plans = (
+            blocks_norm.to(dtype=param_dtype, device=device)
+            if torch.is_tensor(blocks_norm)
+            else torch.as_tensor(blocks_norm, dtype=param_dtype, device=device)
+        )
         if plans.dim() != 3:
             raise ValueError(
                 f'blocks_norm must be 3D (B, H, A), got {tuple(plans.shape)}'
@@ -218,7 +222,11 @@ class FastLeWM(nn.Module):
         """Roll out only the terminal horizon token c_H -> (B, D) fp32."""
         param_dtype = next(self.predictor.parameters()).dtype
         device = next(self.predictor.parameters()).device
-        plans = torch.as_tensor(blocks_norm, dtype=param_dtype, device=device)
+        plans = (
+            blocks_norm.to(dtype=param_dtype, device=device)
+            if torch.is_tensor(blocks_norm)
+            else torch.as_tensor(blocks_norm, dtype=param_dtype, device=device)
+        )
         if plans.dim() != 3:
             raise ValueError(
                 f'blocks_norm must be 3D (B, H, A), got {tuple(plans.shape)}'

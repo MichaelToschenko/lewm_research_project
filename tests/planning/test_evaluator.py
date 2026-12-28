@@ -20,9 +20,13 @@ from stable_worldmodel.planning import (
     GoalMSE,
     ShootingCostEvaluator,
 )
-from stable_worldmodel.policy import PlanConfig
+from stable_worldmodel.planning.evaluator import (
+    flat_goal_encode,
+    split_goal_encode,
+)
 from stable_worldmodel.planning.solver.cem import CEMSolver
 from stable_worldmodel.planning.solver.lagrangian import LagrangianSolver
+from stable_worldmodel.policy import PlanConfig
 
 # CEM-like dimensions; H == T keeps the fake rollout a plain projection.
 B, S, T, D, H, A = 2, 3, 2, 5, 2, 4
@@ -265,3 +269,114 @@ def test_lagrangian_solves_with_cost_evaluator_constraints():
     assert out['lambdas'] is not None
     assert out['lambdas'].shape == (2, 1)
     assert (out['lambdas'] >= 0).all()
+
+
+# ---------------------------------------------------------------------------
+# PGD / differentiability safety: non-tensor goal_* keys, absent action,
+# and detached goal embeddings
+# ---------------------------------------------------------------------------
+
+
+def test_flat_goal_encode_non_tensor_goal_keys_and_absent_action():
+    """Non-tensor goal_* metadata and absent 'action' must not raise KeyError."""
+    torch.manual_seed(0)
+    model = FakeLeWM()
+    info = {
+        'pixels': torch.randn(B, S, T, 3, 8, 8),
+        'goal': torch.randn(B, S, T, 3, 8, 8, requires_grad=True),
+        'goal_proprio': torch.randn(B, S, T, 4),
+        'goal_state': np.zeros((B, S, 2), dtype=np.float32),
+        'goal_label': ['room_a', 'room_b'],
+    }
+
+    seen_keys = []
+    grad_flags = []
+    orig_encode = model.encode
+
+    def spy_encode(goal_dict):
+        seen_keys.append(set(goal_dict))
+        grad_flags.append(torch.is_grad_enabled())
+        return orig_encode(goal_dict)
+
+    model.encode = spy_encode  # type: ignore[method-assign]
+    emb = flat_goal_encode(model, info)
+
+    assert emb.shape == (B, T, D)
+    assert not emb.requires_grad
+    assert emb.grad_fn is None
+    assert grad_flags == [False]
+    assert seen_keys
+    assert 'pixels' in seen_keys[0]
+    assert 'proprio' in seen_keys[0]
+    assert 'goal_state' not in seen_keys[0]
+    assert 'goal_label' not in seen_keys[0]
+    assert 'action' not in seen_keys[0]
+
+
+def test_evaluator_detaches_goal_emb_with_differentiable_candidates():
+    """Cost backward through ShootingCostEvaluator must not retain goal graph."""
+    torch.manual_seed(0)
+    model = FakeLeWM()
+    goal_t = torch.randn(B, S, T, 3, 8, 8, requires_grad=True)
+    info = {
+        'pixels': torch.randn(B, S, T, 3, 8, 8),
+        'goal': goal_t,
+        'goal_state': np.ones((B, S, 2), dtype=np.float32),
+    }
+    ac = _make_action_candidates().requires_grad_(True)
+
+    evaluator = ShootingCostEvaluator(model, GoalMSE())
+    cost = evaluator.get_cost(info, ac)
+
+    assert cost.requires_grad
+    assert not info['goal_emb'].requires_grad
+    assert info['goal_emb'].grad_fn is None
+    cost.sum().backward()
+    assert ac.grad is not None
+    assert torch.isfinite(ac.grad).all()
+    assert goal_t.grad is None
+
+
+def test_split_goal_encode_detaches_embeddings():
+    """split_goal_encode runs under no_grad and detaches all stored embs."""
+
+    class _FakeSplitModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.extra_encoders = {
+                'pixels': None,
+                'proprio': None,
+                'action': None,
+            }
+            self.lin = torch.nn.Linear(3, D)
+
+        def encode(
+            self,
+            info: dict,
+            target: str = 'emb',
+            pixels_key: str = 'pixels',
+            prefix: str = '',
+            emb_keys: list[str] | None = None,
+        ) -> dict:
+            pix = info[pixels_key]
+            base = self.lin(pix.mean(dim=(-2, -1)).movedim(2, -1))
+            info[target] = base
+            info[f'pixels_{target}'] = base
+            for k in emb_keys or []:
+                info[f'{k}_{target}'] = base * 0.5
+            return info
+
+    model = _FakeSplitModel()
+    info = {
+        'pixels': torch.randn(B, S, T, 3, 4, 4),
+        'goal': torch.randn(B, S, T, 3, 4, 4, requires_grad=True),
+        'goal_proprio': torch.randn(B, S, T, 3, requires_grad=True),
+        'goal_note': np.zeros((B, S, 2), dtype=np.float32),
+    }
+    emb = split_goal_encode(model, info)
+
+    assert emb.shape == (B, T, D)
+    for key in ('goal_emb', 'pixels_goal_emb', 'proprio_goal_emb'):
+        assert key in info
+        assert not info[key].requires_grad
+        assert info[key].grad_fn is None
