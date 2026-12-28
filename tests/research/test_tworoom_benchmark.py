@@ -13,7 +13,7 @@ import pytest
 import torch
 
 from scripts.research import run as run_cli
-from scripts.research.tworoom import analyze
+from scripts.research.tworoom import analyze, pilot_val_check
 from scripts.research.tworoom import eval as tw_eval
 from scripts.research.tworoom import geometry as G
 from scripts.research.tworoom import oracles as O
@@ -1094,3 +1094,709 @@ def test_full_trajectory_logging_and_solved_at_t0(tmp_path: Path, monkeypatch):
     assert summary_r8['search'] == 'cem'
     assert summary_r8['pgd_fallbacks'] == 0
     assert (ep_r8['pgd_fallbacks'] == 0).all()
+
+
+class _CentroidLeWM(torch.nn.Module):
+    """Differentiable stand-in mapping red agent frames to 2D (x, y) latents."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.bias = torch.nn.Parameter(torch.zeros(2, dtype=torch.float32))
+        y = torch.arange(224, dtype=torch.float32)
+        x = torch.arange(224, dtype=torch.float32)
+        gy, gx = torch.meshgrid(y, x, indexing='ij')
+        self.register_buffer('gx', gx, persistent=False)
+        self.register_buffer('gy', gy, persistent=False)
+        self.register_buffer(
+            'mean',
+            torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32).view(
+                1, 1, 3, 1, 1
+            ),
+            persistent=False,
+        )
+        self.register_buffer(
+            'std',
+            torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32).view(
+                1, 1, 3, 1, 1
+            ),
+            persistent=False,
+        )
+
+    def encode(self, info: dict) -> dict:
+        pix = info['pixels'].float()
+        rgb = pix * self.std + self.mean
+        # Agent dot is pure red (R > G); background, door, and walls have R == G.
+        w = (rgb[:, :, 0] - rgb[:, :, 1]).clamp(min=0.0) + 1e-8
+        denom = w.sum(dim=(-2, -1))
+        cx = (w * self.gx).sum(dim=(-2, -1)) / denom
+        cy = (w * self.gy).sum(dim=(-2, -1)) / denom
+        info['emb'] = torch.stack([cx, cy], dim=-1) + self.bias * 0.0
+        return info
+
+    def action_encoder(self, plans: torch.Tensor) -> torch.Tensor:
+        # Sum of 5 actions * G.SPEED (2.5 px/step) matches free-space block delta.
+        return G.SPEED * plans.reshape(
+            plans.shape[0], plans.shape[1], 5, 2
+        ).sum(dim=2)
+
+    def predict(self, z: torch.Tensor, act_emb: torch.Tensor) -> torch.Tensor:
+        return z + act_emb
+
+
+class _AsymmetricQuasiLeWM(_CentroidLeWM):
+    """Differentiable stand-in with an asymmetric directed quasimetric cost."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.raw_alpha = torch.nn.Parameter(
+            torch.tensor(-1.0, dtype=torch.float32)
+        )
+        self.cost_calls: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+
+    def latent_cost(
+        self, z_source: torch.Tensor, z_target: torch.Tensor
+    ) -> torch.Tensor:
+        self.cost_calls.append((tuple(z_source.shape), tuple(z_target.shape)))
+        zt = (
+            z_target.unsqueeze(0)
+            if (z_target.dim() == 1 and z_source.dim() > 1)
+            else z_target
+        )
+        under = (zt.float() - z_source.float()).clamp(min=0.0).sum(dim=-1)
+        over = (z_source.float() - zt.float()).clamp(min=0.0).sum(dim=-1)
+        return under + 10.0 * over + self.raw_alpha.float() * 0.0
+
+
+def test_eval_bit_exact_standard_model_without_latent_cost(
+    tmp_path: Path, monkeypatch
+):
+    """Models without latent_cost preserve 100% bit-exact MSE/L2 behavior."""
+    monkeypatch.setattr(tw_eval, 'load_pretrained', lambda _: _CentroidLeWM())
+    ckpt_path = tmp_path / 'std_lewm.pt'
+    ckpt_path.write_text('stub')
+
+    scaler = O.ActionScaler()
+    lm = tw_eval.LeWMEvaluator(ckpt_path, scaler=scaler, device='cpu')
+    assert lm.has_latent_cost is False
+
+    z_s = torch.tensor([[1.0, 2.0], [4.0, -1.0]], dtype=torch.float32)
+    z_g = torch.tensor([2.0, 0.5], dtype=torch.float32)
+    expected_l2 = (z_s - z_g[None]).pow(2).sum(dim=-1)
+    assert torch.equal(lm.latent_cost(z_s, z_g), expected_l2)
+    assert torch.equal(lm.latent_cost(z_s, z_g[None]), expected_l2)
+
+    renderer = O.GpuRenderer(device='cpu', chunk=4)
+    pos = np.array([50.0, 50.0], dtype=np.float32)
+    goal_xy = np.array([75.0, 60.0], dtype=np.float32)
+    z0 = lm.encode_one(renderer.render_chw(pos)[0])
+    z_goal = lm.encode_one(renderer.render_chw(goal_xy)[0])
+
+    gen = torch.Generator().manual_seed(7)
+    cand_norm = torch.randn((8, 5, 10), generator=gen, dtype=torch.float32)
+
+    # Row 1 CEM cost must match goal_mse_exact bit-for-bit.
+    cost_r1 = tw_eval._make_cem_cost_fn(
+        1, pos, goal_xy, z0, z_goal, lm, None, None, renderer
+    )
+    clipped = scaler.clip_norm(cand_norm)
+    expected_r1 = lm.goal_mse_exact(z0, lm.rollout_all(z0, clipped), z_goal)
+    assert torch.equal(cost_r1(cand_norm), expected_r1)
+
+    # Row 2 CEM cost must match (z_end - z_goal[None]).pow(2).sum(-1) bit-for-bit.
+    cost_r2 = tw_eval._make_cem_cost_fn(
+        2, pos, goal_xy, z0, z_goal, lm, None, None, renderer
+    )
+    plans_env = scaler.norm_to_env(cand_norm)
+    end_xy = G.rollout_sim(
+        np.broadcast_to(pos.reshape(1, 2), (len(plans_env), 2)), plans_env
+    )[:, -1]
+    z_end_sim = lm.encode_chw(renderer.render_chw(end_xy), batch=len(end_xy))
+    expected_r2 = (z_end_sim - z_goal[None]).pow(2).sum(dim=-1)
+    assert torch.equal(cost_r2(cand_norm), expected_r2)
+
+    # Row 5 leaf and exact rerank functions match standard L2 / cost_fn.double().
+    leaf_fn, exact_fn = tw_eval._make_grid_cost_fns(
+        False, z0, z_goal, lm, None, None, cost_r1
+    )
+    expected_leaf = (z_s - z_goal[None]).pow(2).sum(-1)
+    assert torch.equal(leaf_fn(z_s), expected_leaf)
+    assert torch.equal(exact_fn(cand_norm), expected_r1.double())
+
+    # PGD Row 1 and Row 2 costs match standard GoalMSE / squared L2 bit-for-bit.
+    cand_pgd = cand_norm[None].clone().requires_grad_(True)
+    r1_pgd = tw_eval._Row1PGDCost(lm, z0, z_goal).get_cost({}, cand_pgd)
+    preds_diff = lm.rollout_all_diff(z0, cand_pgd[0])
+    pe = torch.cat(
+        [z0.reshape(1, -1).expand(len(cand_norm), -1)[:, None], preds_diff],
+        dim=1,
+    )[None]
+    expected_r1_pgd = lm._goal_mse(
+        {'predicted_emb': pe, 'goal_emb': z_goal.reshape(1, 1, -1)}
+    )
+    assert torch.equal(r1_pgd.detach(), expected_r1_pgd.detach())
+
+
+def test_eval_asymmetric_latent_cost_rows_1_2_5_6_and_fallback_scale(
+    tmp_path: Path, monkeypatch
+):
+    """Rows 1, 2, 5, 6 evaluate directed latent_cost(candidate, goal)."""
+    holder: dict[str, _AsymmetricQuasiLeWM] = {}
+
+    def _make_model(_path: str) -> _AsymmetricQuasiLeWM:
+        m = _AsymmetricQuasiLeWM()
+        holder['model'] = m
+        return m
+
+    monkeypatch.setattr(tw_eval, 'load_pretrained', _make_model)
+
+    ckpt_path = tmp_path / 'vg_dummy.pt'
+    ckpt_path.write_text('stub')
+    renderer = O.GpuRenderer(device='cpu', chunk=4)
+    scaler = O.ActionScaler()
+    lm = tw_eval.LeWMEvaluator(ckpt_path, scaler=scaler, device='cpu')
+    assert lm.has_latent_cost is True
+
+    # Start (60, 40) -> Goal (60, 80), dist = 40 px > 16 px.
+    start_xy = np.array([60.0, 40.0], dtype=np.float32)
+    goal_xy = np.array([60.0, 80.0], dtype=np.float32)
+    z0 = lm.encode_one(renderer.render_chw(start_xy)[0])
+    z_goal = lm.encode_one(renderer.render_chw(goal_xy)[0])
+
+    # Node A undershoots z_goal by 10 (d(A, g)=10, d(g, A)=100, L2^2=100).
+    # Node B overshoots z_goal by 4  (d(B, g)=40, d(g, B)=4,   L2^2=16).
+    # Only directed latent_cost(candidate, goal) selects Node A!
+    nodes = np.array([[60.0, 60.0], [60.0, 85.0]], dtype=np.float64)
+    latents = torch.stack(
+        [
+            z_goal + torch.tensor([0.0, -10.0]),
+            z_goal + torch.tensor([0.0, 4.0]),
+        ],
+        dim=0,
+    ).numpy()
+    ref_path = tmp_path / 'ref_asym.npz'
+    O.Reference(
+        nodes, latents, device=torch.device('cpu'), ckpt=str(ckpt_path)
+    ).save(ref_path)
+
+    tasks_path = tmp_path / 'tasks_asym.parquet'
+    pd.DataFrame(
+        [
+            {
+                'task_id': 0,
+                'start_id': 0,
+                'k': 1,  # budget = 2 steps -> single planning call
+                'start_x': 60.0,
+                'start_y': 40.0,
+                'goal_x': 60.0,
+                'goal_y': 80.0,
+            }
+        ]
+    ).to_parquet(tasks_path, index=False)
+
+    # 1) Row 6: verify candidate -> goal order (ref.latents first, z_goal second).
+    out_r6 = tmp_path / 'out_r6'
+    assert (
+        tw_eval.main(
+            [
+                '--row',
+                '6',
+                '--tasks',
+                str(tasks_path),
+                '--ckpt',
+                str(ckpt_path),
+                '--ref',
+                str(ref_path),
+                '--action-mean',
+                '0.0',
+                '0.0',
+                '--action-scale',
+                '1.0',
+                '1.0',
+                '--out-dir',
+                str(out_r6),
+                '--device',
+                'cpu',
+            ]
+        )
+        == 0
+    )
+    pl_r6 = pd.read_parquet(out_r6 / 'row_6' / 'plannings.parquet')
+    assert holder['model'].cost_calls == [((2, 2), (2,))]
+    assert np.isclose(pl_r6['pred_x'].iloc[0], 60.0, atol=1e-4)
+    assert np.isclose(pl_r6['pred_y'].iloc[0], 60.0, atol=1e-4)
+    assert np.isclose(pl_r6['planner_cost'].iloc[0], 10.0, atol=1e-4)
+
+    # 2) Row 1 & Row 2 CEM + PGD cost functions: verify directed cost & grads.
+    # Plan A moves +25 px in y -> lands at y=65 (undershoots 80 by ~15 -> d ~ 15).
+    # Plan B moves +44 px in y -> lands at y=84 (overshoots 80 by ~4  -> d ~ 40,
+    # whereas L2^2 is ~16 < ~225 and reversed d(g, B) is ~4 < ~150!).
+    plan_a_env = np.tile(
+        np.array([[0.0, 0.4]], dtype=np.float32), (25, 1)
+    )  # +25 px
+    plan_b_env = np.tile(
+        np.array([[0.0, 0.704]], dtype=np.float32), (25, 1)
+    )  # +44 px
+    cands_ab = torch.as_tensor(
+        scaler.env_to_norm(np.stack([plan_a_env, plan_b_env], axis=0)),
+        dtype=torch.float32,
+    )
+
+    cost_r1 = tw_eval._make_cem_cost_fn(
+        1, start_xy, goal_xy, z0, z_goal, lm, None, None, renderer
+    )
+    vals_r1 = cost_r1(cands_ab)
+    assert vals_r1[0] < vals_r1[1]
+    z_end_r1 = lm.rollout_latents(z0, scaler.clip_norm(cands_ab))
+    torch.testing.assert_close(vals_r1, lm.latent_cost(z_end_r1, z_goal))
+
+    cost_r2 = tw_eval._make_cem_cost_fn(
+        2, start_xy, goal_xy, z0, z_goal, lm, None, None, renderer
+    )
+    vals_r2 = cost_r2(cands_ab)
+    assert vals_r2[0] < vals_r2[1]
+
+    cands_diff = cands_ab[None].clone().requires_grad_(True)
+    pgd_r1 = tw_eval._Row1PGDCost(lm, z0, z_goal).get_cost({}, cands_diff)
+    assert pgd_r1.shape == (1, 2)
+    torch.testing.assert_close(pgd_r1[0].detach(), vals_r1)
+    pgd_r1.sum().backward()
+    assert (
+        cands_diff.grad is not None and torch.isfinite(cands_diff.grad).all()
+    )
+    assert cands_diff.grad.abs().sum() > 0
+
+    cands_diff2 = cands_ab[None].clone().requires_grad_(True)
+    pgd_r2 = tw_eval._Row2PGDCost(lm, renderer, start_xy, z_goal).get_cost(
+        {}, cands_diff2
+    )
+    assert pgd_r2.shape == (1, 2)
+    torch.testing.assert_close(
+        pgd_r2[0].detach(), vals_r2, atol=1e-3, rtol=1e-3
+    )
+    pgd_r2.sum().backward()
+    assert (
+        cands_diff2.grad is not None and torch.isfinite(cands_diff2.grad).all()
+    )
+
+    # End-to-end CLI smoke on Row 1 and Row 2.
+    for r in (1, 2):
+        out_r = tmp_path / f'out_r{r}'
+        assert (
+            tw_eval.main(
+                [
+                    '--row',
+                    str(r),
+                    '--tasks',
+                    str(tasks_path),
+                    '--ckpt',
+                    str(ckpt_path),
+                    '--action-mean',
+                    '0.0',
+                    '0.0',
+                    '--action-scale',
+                    '1.0',
+                    '1.0',
+                    '--out-dir',
+                    str(out_r),
+                    '--device',
+                    'cpu',
+                ]
+            )
+            == 0
+        )
+        pl_r = pd.read_parquet(out_r / f'row_{r}' / 'plannings.parquet')
+        assert len(pl_r) == 1 and np.isfinite(pl_r['planner_cost'].iloc[0])
+
+    # 3) Row 5: grid leaves, TOP_M rerank, and CEM fallback share exact cost scale.
+    # First test directional grid selection without fallback on goal (60, 80):
+    # vertical grid blocks ([0, 1] and [0, 0]) reach y in {40, 52.5, 65, 77.5, 90, 102.5},
+    # so Row 5 picks 3 up blocks (y=77.5, undershoot cost ~2.5) rather than 4 up
+    # blocks (y=90.0, 10x overshoot cost ~100.0).
+    leaf_fn, exact_fn = tw_eval._make_grid_cost_fns(
+        False, z0, z_goal, lm, None, None, cost_r1
+    )
+    torch.testing.assert_close(
+        leaf_fn(z_end_r1).double(), exact_fn(cands_ab), atol=1e-6, rtol=1e-6
+    )
+    monkeypatch.setattr(
+        tw_eval,
+        '_direction_blocks',
+        lambda n_dirs=16: np.repeat(
+            np.array([[[0.0, 1.0]], [[0.0, 0.0]]], dtype=np.float32),
+            5,
+            axis=1,
+        ),
+    )
+    plan_grid, grid_cost, used_fb = tw_eval._plan_lewm_grid(
+        lm,
+        z0,
+        leaf_fn,
+        exact_fn,
+        cem_plan_env=np.zeros((25, 2), dtype=np.float32),
+        cem_cost=float(cost_r1(torch.zeros((1, 5, 10)))[0].item()),
+        use_exact_cost=False,
+    )
+    assert used_fb is False
+    assert np.isclose(grid_cost, 2.5, atol=0.2)
+    assert np.isclose(plan_grid[:, 1].sum() * G.SPEED, 37.5, atol=1e-5)
+
+    # Next test CEM fallback on diagonal goal (100, 95) from (40, 40) when grid
+    # is restricted to horizontal blocks ([1, 0] and [0, 0]): every grid leaf
+    # keeps y=40 (best grid leaf x=90 gives grid_cost ~ 65.0), while continuous
+    # CEM moves diagonally (cem_cost ~ 52.2 < 65.0) and triggers CEM fallback.
+    diag_tasks = tmp_path / 'tasks_diag.parquet'
+    pd.DataFrame(
+        [
+            {
+                'task_id': 1,
+                'start_id': 0,
+                'k': 1,
+                'start_x': 40.0,
+                'start_y': 40.0,
+                'goal_x': 100.0,
+                'goal_y': 95.0,
+            }
+        ]
+    ).to_parquet(diag_tasks, index=False)
+    monkeypatch.setattr(
+        tw_eval,
+        '_direction_blocks',
+        lambda n_dirs=16: np.repeat(
+            np.array([[[1.0, 0.0]], [[0.0, 0.0]]], dtype=np.float32),
+            5,
+            axis=1,
+        ),
+    )
+    out_r5 = tmp_path / 'out_r5'
+    assert (
+        tw_eval.main(
+            [
+                '--row',
+                '5',
+                '--tasks',
+                str(diag_tasks),
+                '--ckpt',
+                str(ckpt_path),
+                '--action-mean',
+                '0.0',
+                '0.0',
+                '--action-scale',
+                '1.0',
+                '1.0',
+                '--out-dir',
+                str(out_r5),
+                '--device',
+                'cpu',
+            ]
+        )
+        == 0
+    )
+    ep_r5 = pd.read_parquet(out_r5 / 'row_5' / 'episodes.parquet')
+    pl_r5 = pd.read_parquet(out_r5 / 'row_5' / 'plannings.parquet')
+    assert int(ep_r5['cem_fallbacks'].iloc[0]) == 1
+    assert bool(pl_r5['fallback_used'].iloc[0]) is True
+    assert float(pl_r5['planner_cost'].iloc[0]) < 65.0
+
+
+def test_eval_rows_3_and_7_schemas_with_asymmetric_cost_model(
+    tmp_path: Path, monkeypatch
+):
+    """Rows 3 and 7 keep 2px 1-NN exact-step schemas without calling latent_cost."""
+    holder: dict[str, _AsymmetricQuasiLeWM] = {}
+
+    def _make_model(_path: str) -> _AsymmetricQuasiLeWM:
+        m = _AsymmetricQuasiLeWM()
+        holder['model'] = m
+        return m
+
+    monkeypatch.setattr(tw_eval, 'load_pretrained', _make_model)
+    monkeypatch.setattr(
+        tw_eval,
+        '_direction_blocks',
+        lambda n_dirs=16: np.repeat(
+            np.array([[[1.0, 0.0]], [[-1.0, 0.0]], [[0.0, 0.0]]], np.float32),
+            5,
+            axis=1,
+        ),
+    )
+
+    ckpt_path = tmp_path / 'vg_r37.pt'
+    ckpt_path.write_text('stub')
+    ref_path = tmp_path / 'ref_r37.npz'
+    O.Reference(
+        np.array([[40.0, 40.0], [65.0, 40.0], [90.0, 40.0]], dtype=np.float64),
+        np.array([[40.0, 40.0], [65.0, 40.0], [90.0, 40.0]], dtype=np.float32),
+        device=torch.device('cpu'),
+        ckpt=str(ckpt_path),
+    ).save(ref_path)
+
+    tasks_path = tmp_path / 'tasks_r37.parquet'
+    pd.DataFrame(
+        [
+            {
+                'task_id': 0,
+                'start_id': 0,
+                'k': 1,
+                'start_x': 40.0,
+                'start_y': 40.0,
+                'goal_x': 90.0,
+                'goal_y': 40.0,
+            }
+        ]
+    ).to_parquet(tasks_path, index=False)
+
+    out_dir = tmp_path / 'out_r37'
+    for row in (3, 7):
+        assert (
+            tw_eval.main(
+                [
+                    '--row',
+                    str(row),
+                    '--search',
+                    'cem',
+                    '--tasks',
+                    str(tasks_path),
+                    '--ckpt',
+                    str(ckpt_path),
+                    '--ref',
+                    str(ref_path),
+                    '--action-mean',
+                    '0.0',
+                    '0.0',
+                    '--action-scale',
+                    '1.0',
+                    '1.0',
+                    '--out-dir',
+                    str(out_dir),
+                    '--device',
+                    'cpu',
+                ]
+            )
+            == 0
+        )
+        assert holder['model'].cost_calls == []
+        rdir = out_dir / f'row_{row}'
+        ep = pd.read_parquet(rdir / 'episodes.parquet')
+        st = pd.read_parquet(rdir / 'steps.parquet')
+        pl = pd.read_parquet(rdir / 'plannings.parquet')
+        sm = json.loads((rdir / 'summary.json').read_text())
+
+        assert list(ep.columns) == list(tw_eval.EPISODES_SCHEMA.names)
+        assert list(st.columns) == list(tw_eval.STEPS_SCHEMA.names)
+        assert list(pl.columns) == list(tw_eval.PLANNINGS_SCHEMA.names)
+        assert np.isfinite(pl['pred_x']).all()
+        assert np.isfinite(pl['pred_y']).all()
+        assert (
+            np.isfinite(pl['nn_dist2']).all() and (pl['nn_dist2'] >= 0.0).all()
+        )
+        assert np.isfinite(ep['mean_nn_dist2']).all()
+        assert np.isfinite(ep['max_nn_dist2']).all()
+        assert sm['row'] == row and sm['n_tasks'] == 1
+
+
+def test_pilot_val_check_synthetic_dataset_and_leak_guard(
+    tmp_path: Path, monkeypatch
+):
+    """pilot_val_check evaluates strictly val_episodes.txt and rejects split leaks."""
+    import h5py
+
+    renderer = O.GpuRenderer(device='cpu', chunk=32)
+
+    # Compact 2px lattice patch over the synthetic trajectory patch [38..90]^2
+    # so Reference.build runs in < 50 ms on CPU while preserving <= 2 px accuracy.
+    xs = np.arange(38.0, 92.0, 2.0, dtype=np.float64)
+    xx, yy = np.meshgrid(xs, xs, indexing='ij')
+    patch_nodes = np.c_[xx.ravel(), yy.ravel()]
+    patch_nodes = patch_nodes[G.is_free(patch_nodes)]
+    monkeypatch.setattr(G, 'lattice_2px', lambda step=2.0: patch_nodes)
+
+    ckpt_vg = tmp_path / 'vg_ckpt.pt'
+    ckpt_base = tmp_path / 'base_ckpt.pt'
+    ckpt_vg.write_text('vg')
+    ckpt_base.write_text('base')
+
+    def _loader(path_str: str) -> torch.nn.Module:
+        if Path(path_str).name == 'vg_ckpt.pt':
+            return _AsymmetricQuasiLeWM()
+        return _CentroidLeWM()
+
+    monkeypatch.setattr(tw_eval, 'load_pretrained', _loader)
+
+    # Build 6 episodes of length 30:
+    # - train: [0, 1] with poison proprio [9999, 9999]
+    # - val:   [2, 3, 4] with real rendered Two-Room trajectories
+    # - test:  [5] with poison proprio [-9999, -9999]
+    ep_len = np.array([30, 30, 30, 30, 20, 30], dtype=np.int64)
+    ep_offset = np.concatenate([[0], np.cumsum(ep_len[:-1])])
+    total_rows = int(ep_len.sum())
+
+    pixels = np.zeros((total_rows, 224, 224, 3), dtype=np.uint8)
+    actions = np.zeros((total_rows, 2), dtype=np.float32)
+    proprio = np.zeros((total_rows, 2), dtype=np.float32)
+
+    val_starts = {
+        2: np.array([42.0, 42.0], dtype=np.float32),
+        3: np.array([46.0, 44.0], dtype=np.float32),
+        4: np.array(
+            [50.0, 50.0], dtype=np.float32
+        ),  # short ep (< k+1 for k=25)
+    }
+    act_step = np.array([0.4, 0.3], dtype=np.float32)
+
+    for ep in range(len(ep_len)):
+        g0 = int(ep_offset[ep])
+        ln = int(ep_len[ep])
+        if ep in val_starts:
+            cur = val_starts[ep].copy()
+            pts = [cur.copy()]
+            for _ in range(ln - 1):
+                cur = G.step_sim(cur[None], act_step[None], speed=G.SPEED)[0]
+                pts.append(cur.copy())
+            pts_arr = np.stack(pts, axis=0)
+            proprio[g0 : g0 + ln] = pts_arr
+            actions[g0 : g0 + ln - 1] = act_step
+            actions[g0 + ln - 1] = np.nan
+            chw = renderer.render_chw(pts_arr).numpy()
+            pixels[g0 : g0 + ln] = np.transpose(chw, (0, 2, 3, 1))
+        else:
+            poison = 9999.0 if ep < 2 else -9999.0
+            proprio[g0 : g0 + ln] = poison
+            actions[g0 : g0 + ln - 1] = act_step
+            actions[g0 + ln - 1] = np.nan
+
+    h5_path = tmp_path / 'synth_tworoom.h5'
+    with h5py.File(h5_path, 'w') as f:
+        f['ep_len'] = ep_len
+        f['ep_offset'] = ep_offset
+        f['pixels'] = pixels
+        f['action'] = actions
+        f['proprio'] = proprio
+
+    splits_dir = tmp_path / 'splits'
+    splits_dir.mkdir()
+    (splits_dir / 'train_episodes.txt').write_text('0\n1\n')
+    (splits_dir / 'val_episodes.txt').write_text('2\n3\n4\n')
+    (splits_dir / 'test_episodes.txt').write_text('5\n')
+
+    out_json = tmp_path / 'pilot_val.json'
+    ref_vg = tmp_path / 'ref_vg.npz'
+    ref_base = tmp_path / 'ref_base.npz'
+
+    rc = pilot_val_check.main(
+        [
+            '--ckpt',
+            str(ckpt_vg),
+            '--base-ckpt',
+            str(ckpt_base),
+            '--dataset',
+            str(h5_path),
+            '--splits-dir',
+            str(splits_dir),
+            '--ref',
+            str(ref_vg),
+            '--base-ref',
+            str(ref_base),
+            '--out-json',
+            str(out_json),
+            '--n-val-tasks',
+            '2',
+            '--k',
+            '25',
+            '--action-mean',
+            '0.0',
+            '0.0',
+            '--action-scale',
+            '1.0',
+            '1.0',
+            '--device',
+            'cpu',
+            '--enforce-gates',
+        ]
+    )
+    assert rc == 0
+    assert ref_vg.is_file() and ref_base.is_file()
+
+    raw_text = out_json.read_text(encoding='utf-8')
+    u_pref = '/' + 'Users/'
+    h_pref = '/' + 'home/'
+    assert u_pref not in raw_text and h_pref not in raw_text
+    assert '\u2014' not in raw_text and '\u2013' not in raw_text
+
+    report = json.loads(raw_text)
+    assert report['split'] == 'val'
+    assert report['leak_free_verified'] is True
+    assert report['has_latent_cost'] is True
+    assert report['n_val_episodes'] == 3
+    assert report['n_eligible_episodes'] == 2
+    assert report['n_val_tasks'] == 2
+    assert report['val_task_episodes'] == [2, 3]
+
+    knn = report['knn_2px_val']
+    assert knn['o1_lattice_self_max_px'] == 0.0
+    for key in ('pred_1_step', 'pred_5_steps'):
+        for field in ('median_px', 'p90_px', 'mean_px', 'pass_le_4px'):
+            assert field in knn[key]
+        assert knn[key]['pass_le_4px'] is True
+        assert (
+            knn[key]['max_px'] < 4.0
+        )  # proves poison train/test rows untouched
+    assert knn['pass_le_4px'] is True
+
+    assert report['latent_cost_atlas_val']['finite_all'] is True
+    assert report['latent_cost_atlas_val']['collapsed'] is False
+    assert report['val_planning']['row_6']['n_tasks'] == 2
+    assert report['val_planning']['row_1']['n_tasks'] == 2
+    assert report['val_planning']['row_6']['success_pct'] == 100.0
+    assert report['val_planning']['row_1']['success_pct'] == 100.0
+
+    bc = report['base_comparison']
+    assert bc['base_has_latent_cost'] is False
+    assert 'delta_row_6_pp' in bc and 'delta_row_1_pp' in bc
+    assert bc['delta_spearman_vs_exact_steps'] is not None
+
+    # Leak guards must reject train/val or test/val overlaps.
+    bad_test_splits = tmp_path / 'splits_leak_test'
+    bad_test_splits.mkdir()
+    (bad_test_splits / 'train_episodes.txt').write_text('0\n1\n')
+    (bad_test_splits / 'val_episodes.txt').write_text('2\n5\n')
+    (bad_test_splits / 'test_episodes.txt').write_text('5\n')
+    with pytest.raises(ValueError, match='overlaps test_episodes.txt'):
+        pilot_val_check.main(
+            [
+                '--ckpt',
+                str(ckpt_vg),
+                '--dataset',
+                str(h5_path),
+                '--splits-dir',
+                str(bad_test_splits),
+                '--out-json',
+                str(tmp_path / 'bad1.json'),
+                '--k',
+                '25',
+                '--device',
+                'cpu',
+            ]
+        )
+
+    bad_train_splits = tmp_path / 'splits_leak_train'
+    bad_train_splits.mkdir()
+    (bad_train_splits / 'train_episodes.txt').write_text('0\n2\n')
+    (bad_train_splits / 'val_episodes.txt').write_text('2\n3\n')
+    (bad_train_splits / 'test_episodes.txt').write_text('5\n')
+    with pytest.raises(ValueError, match='overlaps train_episodes.txt'):
+        pilot_val_check.main(
+            [
+                '--ckpt',
+                str(ckpt_vg),
+                '--dataset',
+                str(h5_path),
+                '--splits-dir',
+                str(bad_train_splits),
+                '--out-json',
+                str(tmp_path / 'bad2.json'),
+                '--k',
+                '25',
+                '--device',
+                'cpu',
+            ]
+        )

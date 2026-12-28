@@ -6,3 +6,4 @@ from .lewm import *
 from .loss import *
 from .prejepa import *
 from .utils import *
+from .vg_jepa import *

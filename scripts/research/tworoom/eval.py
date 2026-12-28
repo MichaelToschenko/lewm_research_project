@@ -158,6 +158,9 @@ class LeWMEvaluator:
         self.is_fast_lewm = hasattr(
             self.model, 'rollout_terminal'
         ) and hasattr(self.model, 'predict_grid_leaves')
+        self.has_latent_cost = callable(
+            getattr(self.model, 'latent_cost', None)
+        )
         self.scaler = scaler or ActionScaler()
         self.encode_batch = int(encode_batch)
         stats = dt.dataset_stats.ImageNet
@@ -211,9 +214,15 @@ class LeWMEvaluator:
         if self.is_fast_lewm:
             return self.model.rollout_all(z0, plans)
         b, h = plans.shape[:2]
-        z_start = z0.to(dtype=torch.float32, device=self.device).view(1, -1)
-        if b > 1:
+        z_start = z0.to(dtype=torch.float32, device=self.device)
+        if z_start.dim() == 1:
+            z_start = z_start.view(1, -1)
+        if z_start.size(0) == 1 and b > 1:
             z_start = z_start.expand(b, -1)
+        elif z_start.size(0) != b:
+            raise ValueError(
+                f'z0 batch size {z_start.size(0)} != plans batch {b}'
+            )
         act = self.model.action_encoder(plans)
         embs = [z_start]
         for t in range(h):
@@ -241,9 +250,15 @@ class LeWMEvaluator:
         if self.is_fast_lewm:
             return self.model.rollout_all(z0, plans)
         b, h = plans.shape[:2]
-        z_start = z0.to(dtype=torch.float32, device=self.device).view(1, -1)
-        if b > 1:
+        z_start = z0.to(dtype=torch.float32, device=self.device)
+        if z_start.dim() == 1:
+            z_start = z_start.view(1, -1)
+        if z_start.size(0) == 1 and b > 1:
             z_start = z_start.expand(b, -1)
+        elif z_start.size(0) != b:
+            raise ValueError(
+                f'z0 batch size {z_start.size(0)} != plans batch {b}'
+            )
         act = self.model.action_encoder(plans)
         embs = [z_start]
         for t in range(h):
@@ -270,6 +285,16 @@ class LeWMEvaluator:
         return self._goal_mse(
             {'predicted_emb': pe, 'goal_emb': z_goal.reshape(1, 1, -1)}
         )[0]
+
+    def latent_cost(
+        self, z_source: torch.Tensor, z_target: torch.Tensor
+    ) -> torch.Tensor:
+        """Compute directed latent distance d(z_source, z_target) >= 0."""
+        if self.has_latent_cost:
+            return self.model.latent_cost(z_source, z_target)
+        if z_target.dim() == 1 and z_source.dim() > 1:
+            z_target = z_target.unsqueeze(0)
+        return (z_source - z_target).pow(2).sum(dim=-1)
 
 
 @torch.inference_mode()
@@ -446,6 +471,7 @@ def _make_cem_cost_fn(
 ):
     use_sim = row in (2, 4)
     use_exact = row in (3, 4)
+    has_lc = bool(getattr(lm, 'has_latent_cost', False))
 
     def _cost(cand_norm: torch.Tensor) -> torch.Tensor:
         if use_sim:
@@ -460,12 +486,17 @@ def _make_cem_cost_fn(
             z_end = lm.encode_chw(
                 renderer.render_chw(end_xy), batch=len(end_xy)
             )
+            if has_lc:
+                return lm.latent_cost(z_end, z_goal)
             return (z_end - z_goal[None]).pow(2).sum(dim=-1)
 
         clipped = lm.scaler.clip_norm(cand_norm)
         if use_exact:
             z_end = lm.rollout_latents(z0, clipped)
             return steps_ref[ref.nearest_idx_tensor(z_end, exact=True)]
+        if has_lc:
+            z_end = lm.rollout_latents(z0, clipped)
+            return lm.latent_cost(z_end, z_goal)
         if getattr(lm, 'is_fast_lewm', False) and hasattr(
             lm, 'goal_mse_exact'
         ):
@@ -494,7 +525,11 @@ def _make_grid_cost_fns(
 
         return _leaf, _exact
 
+    has_lc = bool(getattr(lm, 'has_latent_cost', False))
+
     def _leaf_lat(zl: torch.Tensor) -> torch.Tensor:
+        if has_lc:
+            return lm.latent_cost(zl, z_goal)
         return (zl - z_goal[None]).pow(2).sum(-1)
 
     def _exact_lat(pn: torch.Tensor) -> torch.Tensor:
@@ -519,6 +554,12 @@ class _Row1PGDCost:
     def get_cost(
         self, info_dict: dict, action_candidates: torch.Tensor
     ) -> torch.Tensor:
+        if getattr(self.lm, 'has_latent_cost', False):
+            with O.fast_attention_t1(True):
+                z_end = self.lm.rollout_latents_diff(
+                    self.z0, action_candidates[0]
+                )
+            return self.lm.latent_cost(z_end, self.z_goal)[None]
         if getattr(self.lm, 'is_fast_lewm', False):
             with O.fast_attention_t1(True):
                 preds = self.lm.rollout_latents_diff(
@@ -562,6 +603,8 @@ class _Row2PGDCost:
         end_xy = O.diff_rollout_pushout(pos0, plans_env)[:, -1]
         frames_ste = self.renderer.render_chw_ste(end_xy)
         z_end = self.lm.encode_pixels_diff(frames_ste)
+        if getattr(self.lm, 'has_latent_cost', False):
+            return self.lm.latent_cost(z_end, self.z_goal)[None]
         return (z_end - self.z_goal[None]).pow(2).sum(dim=-1)[None]
 
 
@@ -840,13 +883,19 @@ def _plan_step(
             O.tf32_matmul(False),
         ):
             pgd_clipped = lm.scaler.clip_norm(pgd_norm.to(device=device))[None]
-            if getattr(lm, 'is_fast_lewm', False):
+            if getattr(lm, 'has_latent_cost', False):
+                z_end_pgd = lm.rollout_latents(z0, pgd_clipped)
+                pgd_cost = float(lm.latent_cost(z_end_pgd, z_goal)[0].item())
+            elif getattr(lm, 'is_fast_lewm', False):
                 preds_pgd = lm.rollout_latents(z0, pgd_clipped)[:, None, :]
+                pgd_cost = float(
+                    lm.goal_mse_exact(z0, preds_pgd, z_goal)[0].item()
+                )
             else:
                 preds_pgd = lm.rollout_all(z0, pgd_clipped)
-            pgd_cost = float(
-                lm.goal_mse_exact(z0, preds_pgd, z_goal)[0].item()
-            )
+                pgd_cost = float(
+                    lm.goal_mse_exact(z0, preds_pgd, z_goal)[0].item()
+                )
         cost_fn = _make_cem_cost_fn(
             1, cur, goal_eff, z0, z_goal, lm, ref, steps_ref, renderer
         )
@@ -886,7 +935,10 @@ def _plan_step(
             z_end = lm.encode_chw(
                 renderer.render_chw(end_xy), batch=len(end_xy)
             )
-            exact_costs = (z_end - z_goal[None]).pow(2).sum(dim=-1)
+            if getattr(lm, 'has_latent_cost', False):
+                exact_costs = lm.latent_cost(z_end, z_goal)
+            else:
+                exact_costs = (z_end - z_goal[None]).pow(2).sum(dim=-1)
             best_s = int(torch.argmin(exact_costs).item())
         return (
             plans_env[best_s],
@@ -1061,6 +1113,11 @@ def _run_episode(
         if use_exact:
             sim_node_costs = steps_nodes
             sim_tie_costs = G.geodesic_to_goal(nodes, goal_eff, metric='l2')
+        elif getattr(lm, 'has_latent_cost', False):
+            with torch.no_grad():
+                sim_node_costs = (
+                    lm.latent_cost(ref.latents, z_goal).double().cpu().numpy()
+                )
         else:
             sim_node_costs = (
                 (ref.latents - z_goal[None])
