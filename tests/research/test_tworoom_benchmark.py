@@ -122,7 +122,7 @@ def test_geometry_projection_and_exact_steps():
     assert solved
 
 
-def test_analyze_shapley_additivity_and_ci():
+def test_analyze_table_conditionals_and_ci():
     rows = []
     for seed in range(4):
         base = {
@@ -148,11 +148,34 @@ def test_analyze_shapley_additivity_and_ci():
                 }
             )
     summary = analyze.summarize_table(pd.DataFrame(rows), ks=[200])
+    assert 'contributions_pp' not in summary
+
+    table = summary['main_table_success_pct']
+    assert len(table) == 8
+    assert table['1']['200']['n'] == 4
+    assert np.isclose(table['1']['200']['mean'], 11.5, atol=1e-9)
+    assert table['1']['200']['half'] is not None
+    assert table['4']['200']['half'] is None
+    assert table['8']['200']['half'] is None
+
     gap = summary['gap_row8_minus_row1_pp']['200']['mean']
-    c_cost = summary['contributions_pp']['cost']['200']['mean']
-    c_search = summary['contributions_pp']['search']['200']['mean']
-    c_model = summary['contributions_pp']['model']['200']['mean']
-    assert np.isclose(c_cost + c_search + c_model, gap, atol=1e-9)
+    assert np.isclose(gap, 88.5, atol=1e-9)
+
+    r1 = table['1']['200']['mean']
+    r3 = table['3']['200']['mean']
+    r7 = table['7']['200']['mean']
+    r8 = table['8']['200']['mean']
+    assert np.isclose((r3 - r1) + (r7 - r3) + (r8 - r7), gap, atol=1e-9)
+
+    cond = summary['conditional_effects_pp']
+    assert np.isclose(
+        cond['cost_given_cem_lewm']['200']['mean']
+        + cond['search_given_exact_lewm']['200']['mean']
+        + (r8 - r7),
+        gap,
+        atol=1e-9,
+    )
+
     assert analyze.student_ci([])['mean'] is None
     assert analyze.student_ci([42.0])['half'] is None
     md = analyze.format_markdown(summary)
@@ -301,6 +324,7 @@ def test_analyze_search_auto_pgd_preflight_and_fallbacks(tmp_path: Path):
     )
     assert rc == 0
     nums = json.loads((out_dir / 'numbers.json').read_text())
+    assert 'contributions_pp' not in nums
     assert nums['search'] == 'PGD'
     for r in ('1', '2', '3', '4'):
         assert nums['spec'][r]['search'] == 'PGD'

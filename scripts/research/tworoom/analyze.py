@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Aggregate 8-row Two-Room diagnostic results into tables and Shapley decompositions."""
+"""Aggregate 8-row Two-Room diagnostic results into summary tables and conditional effects."""
 
 from __future__ import annotations
 
@@ -35,12 +35,6 @@ ROW_LABELS = {
     6: 'Model + Search',
     7: 'Cost + Search',
     8: 'All (oracle)',
-}
-
-SHAPLEY = {
-    'model': ((2, 1, 1 / 3), (4, 3, 1 / 6), (6, 5, 1 / 6), (8, 7, 1 / 3)),
-    'cost': ((3, 1, 1 / 3), (4, 2, 1 / 6), (7, 5, 1 / 6), (8, 6, 1 / 3)),
-    'search': ((5, 1, 1 / 3), (6, 2, 1 / 6), (7, 3, 1 / 6), (8, 4, 1 / 3)),
 }
 
 CONDITIONAL = {
@@ -264,7 +258,7 @@ def summarize_table(
     preflight: dict | None = None,
     fallbacks_by_seed: dict[str, dict[str, dict[str, int]]] | None = None,
 ) -> dict:
-    """Compute 8-row means/CIs, Shapley contributions, and conditional effects."""
+    """Compute 8-row means/CIs, conditional effects, and total gap."""
     search_norm = _normalize_search(search)
     search_label = 'PGD' if search_norm == 'pgd' else 'CEM'
     spec_map = build_spec(search_norm)
@@ -290,21 +284,6 @@ def summarize_table(
                 }
             else:
                 main_table[str(row)][str(k)] = student_ci(vals)
-
-    shapley = {}
-    for comp, terms in SHAPLEY.items():
-        shapley[comp] = {}
-        for k in ks:
-            vals = []
-            for s in seeds:
-                terms_val = [
-                    w * (lookup[(s, hi, k)] - lookup[(s, lo, k)])
-                    for hi, lo, w in terms
-                    if (s, hi, k) in lookup and (s, lo, k) in lookup
-                ]
-                if len(terms_val) == len(terms):
-                    vals.append(sum(terms_val))
-            shapley[comp][str(k)] = student_ci(vals)
 
     conditional = {}
     for name, (hi, lo) in cond_map.items():
@@ -338,7 +317,6 @@ def summarize_table(
             for r, (m, c, s) in spec_map.items()
         },
         'main_table_success_pct': main_table,
-        'contributions_pp': shapley,
         'conditional_effects_pp': conditional,
         'gap_row8_minus_row1_pp': gap,
     }

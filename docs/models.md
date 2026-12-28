@@ -1,15 +1,15 @@
-# Models and Planned Add-Ons
+# Models and Add-Ons
 
-This document summarizes the base latent world model and the planned add-ons evaluated under the unified Two-Room $2^3$ diagnostic protocol (`Model x Cost x Search`, 8 training seeds `0..7`, horizons $k \in \{25, 50, 100, 200\}$).
+This document summarizes the base latent world model and the add-ons evaluated under the unified Two-Room $2^3$ diagnostic protocol (`Model x Cost x Search`, 8 training seeds `0..7`, horizons $k \in \{25, 50, 100, 200\}$).
 
 ## Summary Matrix
 
 | Role / Primary Axis | Method | Reference | Core Mechanism | Status |
 | :--- | :--- | :--- | :--- | :--- |
 | Base | **Base LeWM** | [Maes et al., 2026](https://arxiv.org/abs/2603.19312) | 1-step AR latent predictor + `SIGReg` ($\lambda = 0.09$), latent L2 cost, CEM | Completed (8 seeds) |
-| Model | **VLWM (P1)** | [arXiv:2606.21775](https://arxiv.org/abs/2606.21775) | Multi-step action-chunk predictor ($K_{\max}=5$) with curriculum | Planned |
+| Model | **Fast-LeWM** | [Gao & Xu, 2026](https://arxiv.org/abs/2606.26217) | Parallel Action-Prefix Multi-Horizon Prediction on `LeWM + SIGReg` (ICLR 2027) | In progress (8 seeds) |
 | Cost | **Value-Guided JEPA** | [Destrade et al., 2026](https://arxiv.org/abs/2601.00844) | Joint encoder/predictor training with IQL value shaping | Planned |
-| Search (1st-order) | **GD / PGD** | Bharadhwaj et al., 2020 | Gradient-based action optimization through frozen `Base LeWM` | Planned |
+| Search (1st-order) | **PGD** | [Jyothir et al., 2023](https://arxiv.org/abs/2312.17227); [Zhou et al., 2025](https://arxiv.org/abs/2411.04983); [Bharadhwaj et al., 2020](https://arxiv.org/abs/2004.08763) | Projected gradient action optimization onto dataset-normalized `Box(-1, 1)` bounds through frozen `Base LeWM` | Completed (8 seeds) |
 | Search + Action Model | **LeWAM** | [Balestriero, 2026](https://arxiv.org/abs/2610.12818) | Mixture-of-Transformers world + Flow Matching action generator | Planned |
 | Hierarchy | **H-JEPA** | [Zhang et al., 2026](https://arxiv.org/abs/2610.06805) | Two-level JEPA hierarchy producing macro latent subgoals | Planned |
 | Reserve baseline | **PLDM** | [Sobal et al., 2025](https://arxiv.org/abs/2502.14819) | Multi-regularizer JEPA (`VICReg + temp + IDM`) evaluated with CEM | Reserve |
@@ -35,14 +35,14 @@ $$
 
 ---
 
-## Model Axis: VLWM (P1)
+## Model Axis: Fast-LeWM
 
-[VLWM](https://arxiv.org/abs/2606.21775) replaces single-step rollouts with multi-step prediction over fixed action chunks (up to $K_{\max} = 5$ steps) trained with a horizon curriculum on top of the `LeWM + SIGReg` backbone. Jumping across multiple steps in one forward pass tests whether multi-step chunk prediction reduces compounding rollout error and out-of-distribution (OOD) hallucinations exposed by exhaustive search (Row 7).
+[Fast-LeWM (Gao & Xu, 2026, ICLR 2027)](https://arxiv.org/abs/2606.26217) replaces step-by-step autoregressive rollouts with parallel **Action-Prefix Multi-Horizon Prediction** on top of the `LeWM + SIGReg` backbone ($\lambda = 0.09$). Starting from a shared anchor latent $z_t$, it predicts all future horizon states $h \in \{1, \dots, H\}$ directly from their action prefixes $a_{t:t+h-1}$ in parallel without feeding predicted latents back into the predictor. This tests whether eliminating autoregressive rollout error reduces compounding dynamics drift and OOD hallucinations (Row 7), and whether joint multi-horizon supervision reshapes encoder latent cost geometry (Row 6).
 
 ### Training Objective
 
 $$
-\mathcal{L}_{\text{VLWM}} = \sum_{k=1}^{K} \| P_\theta(z_t, a_{t:t+k-1}) - z_{t+k} \|_2^2 + \lambda \, \mathcal{L}_{\text{SIGReg}}.
+\mathcal{L}_{\text{Fast-LeWM}} = \frac{1}{H} \sum_{h=1}^{H} \| P_\theta(z_t, a_{t:t+h-1}) - z_{t+h} \|_2^2 + \lambda \, \mathcal{L}_{\text{SIGReg}}.
 $$
 
 ---
@@ -62,15 +62,15 @@ where $L_2^\tau(u) = |\tau - \mathbb{1}(u < 0)| \, u^2$. Planning minimizes $-V_
 
 ---
 
-## Search Axis: GD / PGD
+## Search Axis: PGD
 
-Gradient Descent / Projected Gradient Descent optimizes the continuous action sequence $a_{0:H-1} \in [-1, 1]^{H \times d}$ directly by backpropagating through the differentiable rollout of a frozen `Base LeWM` checkpoint:
+Projected Gradient Descent (PGD; [Jyothir et al., 2023](https://arxiv.org/abs/2312.17227); [Zhou et al., 2025](https://arxiv.org/abs/2411.04983); [Bharadhwaj et al., 2020](https://arxiv.org/abs/2004.08763)) optimizes continuous normalized action blocks $A_{0:H-1}$ directly by backpropagating through frozen `Base LeWM` checkpoints (zero retraining), projecting every iterate onto the dataset-normalized image $\mathcal{B}_{\text{norm}}$ of the environment `Box(-1, 1)` bounds:
 
 $$
-a^{(m+1)} = \Pi_{[-1, 1]}\!\left( a^{(m)} - \eta \, \nabla_{a} J(\hat{z}_H(a^{(m)}), z_g) \right).
+A^{(m+1)} = \Pi_{\mathcal{B}_{\text{norm}}}\!\left( A^{(m)} - \eta_m \, \Delta_{\text{Adam}}\!\left(\nabla_{A} J(\hat{z}_H(A^{(m)}), z_g)\right) \right).
 $$
 
-Because it requires zero retraining, it directly tests whether continuous gradient search exploits OOD pockets in the learned latent dynamics more or less strongly than CEM and discrete $17^5$ grid enumeration.
+Evaluated across all 8 seeds and all 8 cube rows (`45` parallel starts x `30` cosine-decayed Adam steps with best-iterate selection), PGD directly measures how first-order optimization compares against CEM and discrete $17^5$ enumeration on both latent-cost planning and OOD dynamics exploitation.
 
 ---
 
