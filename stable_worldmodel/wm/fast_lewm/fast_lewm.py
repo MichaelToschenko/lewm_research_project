@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Yuntian Gao (MIT License, see stable_worldmodel/wm/fast_lewm/LICENSE).
 """Fast-LeWorldModel implementation (Gao & Xu, arXiv:2606.26217)."""
 
 from __future__ import annotations

@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Yuntian Gao (MIT License, see stable_worldmodel/wm/fast_lewm/LICENSE).
 """Training entrypoint for Fast-LeWorldModel under strict episode splits."""
 
 from __future__ import annotations

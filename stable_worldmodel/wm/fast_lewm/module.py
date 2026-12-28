@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Yuntian Gao (MIT License, see stable_worldmodel/wm/fast_lewm/LICENSE).
 """Neural modules for Fast-LeWorldModel (Gao & Xu, arXiv:2606.26217)."""
 
 import math
